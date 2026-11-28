@@ -210,10 +210,19 @@ api.launch.onStarted(() => {
   running = true;
   setPlayState("running");
 });
-api.launch.onClosed(({ code }) => {
+let crashToast = null;
+api.launch.onClosed(({ code, diag }) => {
   running = false;
   setPlayState("idle");
-  if (code && code !== 0) toast("게임이 비정상적으로 꺼졌습니다. 모드를 확인해 주십시오.", "err");
+  if (crashToast) { crashToast.remove(); crashToast = null; }
+  if (code && code !== 0) {
+    // 원인을 짚어 주고, 문의할 때 붙여 넣을 내용을 버튼 하나로 복사
+    crashToast = toastAction(`${diag?.reason || "게임이 비정상적으로 꺼졌습니다."} ${diag?.hint || ""}`, "오류 내용 복사", async () => {
+      crashToast = null;
+      await api.launch.copyCrash();
+      toast("복사했습니다. 디스코드에 붙여 넣어 보내 주십시오.", "ok");
+    });
+  }
   refreshStatus();
 });
 

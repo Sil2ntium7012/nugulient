@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld("nugul", {
     onProgress: on("launch:progress"),
     onStarted: on("launch:started"),
     onClosed: on("launch:closed"),
+    copyCrash: () => invoke("launch:copy-crash"),
   },
 
   installed: {

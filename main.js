@@ -797,6 +797,68 @@ function ensureServerInList() {
 
 // ─── 실행 ────────────────────────────────────────────────────────────────────
 let gameProcess = null;
+// ─── 게임이 비정상 종료됐을 때 원인 짚기 ─────────────────────────────────────
+// 게임이 마지막으로 내놓은 줄들에서 흔한 원인을 찾아 사람 말로 알려 줌. 못 찾으면 로그를 보내 달라고 안내.
+const gameTail = [];
+let gameStartedAt = 0;
+function diagnoseCrash(code) {
+  const text = gameTail.join("\n");
+  const has = (rx) => rx.test(text);
+  const pick = (rx) => (text.match(rx) || [])[1] || "";
+  let reason = "";
+  let hint = "";
+  if (has(/Incompatible mods found|호환되지 않는 모드/)) {
+    reason = "호환되지 않는 모드가 있습니다.";
+    hint = "모드 탭 > 설치됨에서 최근에 넣은 모드를 꺼 보십시오.";
+  } else if (has(/Failed to read classTweaker file from mod (\S+)/)) {
+    reason = `모드 '${pick(/Failed to read classTweaker file from mod (\S+)/)}' 가 26.1.2 용이 아닙니다.`;
+    hint = "모드 탭 > 설치됨에서 그 모드를 지워 주십시오.";
+  } else if (has(/Could not reserve enough space|Invalid maximum heap size|There is insufficient memory|OutOfMemoryError/)) {
+    reason = "게임에 줄 메모리가 모자랍니다.";
+    hint = "PLAY 옆 메모리를 낮춰 보십시오(4GB 또는 2GB). 다른 프로그램을 끄는 것도 도움이 됩니다.";
+  } else if (has(/EXCEPTION_ACCESS_VIOLATION/) && has(/(ig\w+\.dll|atio\w+\.dll|atig\w+\.dll|nvoglv\w+\.dll|amd\w*\.dll|opengl32\.dll)/i)) {
+    reason = `그래픽 드라이버(${pick(/(ig\w+\.dll|atio\w+\.dll|atig\w+\.dll|nvoglv\w+\.dll|amd\w*\.dll|opengl32\.dll)/i)})에서 오류가 났습니다.`;
+    hint = "그래픽 드라이버를 최신으로 업데이트해 주십시오. 새 PC면 드라이버가 아직 안 깔렸을 수 있습니다.";
+  } else if (has(/GLFW error|WGL: |Failed to create window|does not appear to support OpenGL|Pixel format not accelerated|OpenGL \d\.\d is not supported/i)) {
+    reason = "게임 창(그래픽)을 만들지 못했습니다.";
+    hint = "그래픽 드라이버를 설치하거나 최신으로 업데이트해 주십시오. 새 PC에서 드라이버가 없을 때 자주 납니다.";
+  } else if (has(/UnsupportedClassVersionError|Could not create the Java Virtual Machine|Unrecognized (VM )?option|Error: could not find java/i)) {
+    reason = "자바를 실행하지 못했습니다.";
+    hint = "설정 > 게임 폴더에서 runtime 폴더를 지우고 다시 PLAY 하면 자바를 새로 받습니다.";
+  } else if (has(/Mixin apply (?:for mod (\S+) )?failed|MixinApplyError|InvalidInjectionException|Mixin transformation of .* failed/)) {
+    const mod = pick(/from mod ([\w-]+)/) || pick(/Mixin apply for mod (\S+) failed/);
+    reason = mod ? `모드 '${mod}' 가 게임과 맞지 않아 꺼졌습니다.` : "모드 하나가 게임과 맞지 않아 꺼졌습니다.";
+    hint = "모드 탭 > 설치됨에서 그 모드를 끄거나 업데이트해 주십시오.";
+  } else if (has(/Could not find or load main class|NoClassDefFoundError: net\/fabricmc|ClassNotFoundException: net\.fabricmc/)) {
+    reason = "게임 파일이 덜 받아졌습니다.";
+    hint = "인터넷 연결을 확인하고 다시 PLAY 해 주십시오. 백신이 파일을 지웠을 수도 있습니다.";
+  } else if (has(/crash-reports[\\/](crash-[^\s]+\.txt)/)) {
+    reason = "게임이 실행 중에 오류로 꺼졌습니다.";
+    hint = "아래 '오류 내용 복사'를 눌러 디스코드에 붙여 주시면 원인을 찾을 수 있습니다.";
+  } else if (Date.now() - gameStartedAt < 20000 && gameTail.length < 5) {
+    reason = "게임이 켜지자마자 꺼졌습니다 (게임이 아무 말도 남기지 않음).";
+    hint = "백신 · 보안 프로그램이 막았거나 자바가 실행되지 않은 경우가 많습니다. '오류 내용 복사'를 눌러 보내 주십시오.";
+  } else {
+    reason = "게임이 비정상적으로 꺼졌습니다.";
+    hint = "'오류 내용 복사'를 눌러 디스코드에 붙여 주시면 원인을 찾을 수 있습니다.";
+  }
+  return { reason, hint, code };
+}
+// 문의할 때 붙여 넣을 내용: 런처 · PC 정보 + 게임이 마지막으로 남긴 줄 (계정 토큰은 넣지 않음)
+ipcMain.handle("launch:copy-crash", () => {
+  const os2 = require("os");
+  const files = (() => { try { return fs.readdirSync(DIRS.mod).filter((n) => /\.jar$/i.test(n)); } catch (_) { return []; } })();
+  const head = [
+    `너굴라이언트 ${APP_VERSION} · ${os2.version?.() || os2.release()} · RAM ${Math.round(os2.totalmem() / 1024 ** 3)}GB · 설정 메모리 ${getSettings().memoryGB}GB`,
+    `CPU ${os2.cpus()[0]?.model || "?"}`,
+    `모드 ${files.length}개: ${files.join(", ")}`,
+    "──── 게임이 마지막으로 남긴 줄 ────",
+  ];
+  const tail = gameTail.slice(-120).map((l) => l.replace(/(--accessToken[ ,]+)\S+/g, "$1***").replace(/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "***"));
+  clipboard.writeText("```\n" + [...head, ...tail].join("\n").slice(-6000) + "\n```");
+  return { ok: true };
+});
+
 let closedWhileGame = false; // 게임 중에 창을 닫아서 숨겨 둔 상태
 let quittingForReal = false; // 업데이트 설치 등으로 정말 끄는 중
 let launching = false;
@@ -853,9 +915,12 @@ ipcMain.handle("launch:start", async () => {
         progress("game", pct, `${label} 받는 중`);
       }
     });
+    gameTail.length = 0;
+    gameStartedAt = Date.now();
     launcher.on("data", (line) => {
       const text = String(line).trimEnd();
       log(text);
+      for (const l of text.split(/\r?\n/)) { gameTail.push(l); if (gameTail.length > 500) gameTail.shift(); }
       watchRecommend(text);
     });
     launcher.on("debug", (line) => log("[debug] " + String(line).trimEnd()));
@@ -881,7 +946,9 @@ ipcMain.handle("launch:start", async () => {
         mainWindow.show();
         mainWindow.focus();
       }
-      send("launch:closed", { code });
+      const diag = code && code !== 0 ? diagnoseCrash(code) : null;
+      if (diag) log("[진단] " + diag.reason);
+      send("launch:closed", { code, diag });
     });
 
     progress("game", 0, "게임 파일 확인 중");
