@@ -217,6 +217,16 @@ api.launch.onClosed(({ code, diag }) => {
   if (crashToast) { crashToast.remove(); crashToast = null; }
   if (code && code !== 0) {
     // 원인을 짚어 주고, 문의할 때 붙여 넣을 내용을 버튼 하나로 복사
+    if (diag?.fixable) {
+      crashToast = toastAction(`${diag.reason} ${diag.hint}`, "오류 해결", async () => {
+        crashToast = null;
+        toast("모드 버전을 맞추는 중…");
+        const f = await api.installed.fixCompat();
+        if (!f.ok) return toast(f.error || "해결하지 못했습니다.", "err");
+        const parts = [f.changed.length ? `바꿈: ${f.changed.join(", ")}` : "", f.disabled.length ? `끔: ${f.disabled.join(", ")}` : ""].filter(Boolean);
+        toast(parts.length ? `${parts.join(" / ")}. 다시 PLAY 해 주십시오.` : "바꿀 것을 찾지 못했습니다. '오류 내용 복사'로 보내 주십시오.", parts.length ? "ok" : "err");
+      });
+    } else
     crashToast = toastAction(`${diag?.reason || "게임이 비정상적으로 꺼졌습니다."} ${diag?.hint || ""}`, "오류 내용 복사", async () => {
       crashToast = null;
       await api.launch.copyCrash();
@@ -577,7 +587,7 @@ async function renderInstalled() {
           <div class="ri-desc mono">${esc(it.baseName)}</div>
           <div class="ri-meta"><span>${size}</span>${it.enabled ? "" : "<span>꺼짐</span>"}</div>
         </div>
-        <div class="ri-actions">${control}<button class="btn danger sm" data-del>삭제</button></div>
+        <div class="ri-actions">${control}${installedKind === "mod" && !it.neogul ? '<button class="btn ghost sm" data-ver>버전</button>' : ""}<button class="btn danger sm" data-del>삭제</button></div>
       </div>`;
     })
     .join("");
@@ -586,6 +596,8 @@ async function renderInstalled() {
     const file = row.dataset.file;
     const t = $("[data-toggle]", row);
     if (t) t.onchange = async () => { await api.installed.toggle("mod", file); renderInstalled(); };
+    const vb = $("[data-ver]", row);
+    if (vb) vb.onclick = () => openModVersions(file, $(".ri-title", row).textContent.trim());
     const a = $("[data-apply]", row);
     if (a)
       a.onclick = async () => {
@@ -1668,3 +1680,34 @@ $("#fpBuild").addEventListener("click", async () => {
   toast(r.applied ? `${r.fileName} 을(를) 만들어 적용했습니다. 다음 PLAY 부터 보입니다.` : `${r.fileName} 을(를) 만들었습니다. 게임 안 리소스팩 목록에서 켜 주십시오.`, "ok");
   if ($("#page-mods").classList.contains("active")) { try { renderInstalled?.(); updateInstalledCount?.(); } catch (_) {} }
 });
+
+// ─── 설치됨 탭: 모드 버전 바꾸기 (올리기 · 낮추기) ─────────────────────────────
+async function openModVersions(fileName, title) {
+  $("#mvTitle").textContent = `${title} 버전 바꾸기`;
+  $("#mvList").innerHTML = '<div class="empty">버전 목록을 불러오는 중…</div>';
+  $("#mvUnpin").hidden = true;
+  $("#modVerModal").hidden = false;
+  const r = await api.installed.versions(fileName);
+  if (!r.ok) { $("#mvList").innerHTML = `<div class="empty">${esc(r.error || "불러오지 못했습니다.")}</div>`; return; }
+  const TYPE = { release: "정식", beta: "베타", alpha: "알파" };
+  $("#mvList").innerHTML = r.versions.length
+    ? r.versions.map((v) => `<button class="mv-item ${v.id === r.current ? "cur" : ""}" data-v="${esc(v.id)}">
+        <span class="mv-type ${esc(v.type)}">${TYPE[v.type] || esc(v.type)}</span><b>${esc(v.number)}</b>
+        <small>${v.id === r.current ? "지금 버전" + (r.pinned === v.id ? " · 고정됨" : "") : new Date(v.date).toLocaleDateString("ko-KR")}</small></button>`).join("")
+    : '<div class="empty">26.1.2 용 버전이 없습니다.</div>';
+  $("#mvUnpin").hidden = !r.pinned;
+  $("#mvUnpin").onclick = async () => { await api.installed.unpin(fileName); toast("고정을 풀었습니다. 다음 PLAY 때 런처가 버전을 맞춥니다.", "ok"); $("#modVerModal").hidden = true; };
+  $$("[data-v]", $("#mvList")).forEach((b) => {
+    if (b.classList.contains("cur")) return;
+    b.onclick = async () => {
+      $$("[data-v]", $("#mvList")).forEach((x) => (x.disabled = true));
+      b.querySelector("small").textContent = "받는 중…";
+      const s2 = await api.installed.setVersion(fileName, b.dataset.v);
+      if (!s2.ok) { toast(s2.error || "바꾸지 못했습니다.", "err"); $$("[data-v]", $("#mvList")).forEach((x) => (x.disabled = false)); b.querySelector("small").textContent = ""; return; }
+      $("#modVerModal").hidden = true;
+      toast(`${title} 을(를) ${s2.version} 으로 바꿨습니다. 다음 PLAY 부터 적용됩니다.`, "ok");
+      if (s2.warn) toastAction(s2.warn, "확인", () => {});
+      renderInstalled();
+    };
+  });
+}

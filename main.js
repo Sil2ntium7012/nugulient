@@ -807,9 +807,11 @@ function diagnoseCrash(code) {
   const pick = (rx) => (text.match(rx) || [])[1] || "";
   let reason = "";
   let hint = "";
+  let fixable = false;
   if (has(/Incompatible mods found|호환되지 않는 모드/)) {
     reason = "호환되지 않는 모드가 있습니다.";
-    hint = "모드 탭 > 설치됨에서 최근에 넣은 모드를 꺼 보십시오.";
+    hint = "'오류 해결'을 누르면 맞는 버전으로 바꾸거나(올리기 · 낮추기) 안 맞는 모드를 꺼 둡니다.";
+    fixable = true;
   } else if (has(/Failed to read classTweaker file from mod (\S+)/)) {
     reason = `모드 '${pick(/Failed to read classTweaker file from mod (\S+)/)}' 가 26.1.2 용이 아닙니다.`;
     hint = "모드 탭 > 설치됨에서 그 모드를 지워 주십시오.";
@@ -842,7 +844,7 @@ function diagnoseCrash(code) {
     reason = "게임이 비정상적으로 꺼졌습니다.";
     hint = "'오류 내용 복사'를 눌러 디스코드에 붙여 주시면 원인을 찾을 수 있습니다.";
   }
-  return { reason, hint, code };
+  return { reason, hint, code, fixable };
 }
 // 문의할 때 붙여 넣을 내용: 런처 · PC 정보 + 게임이 마지막으로 남긴 줄 (계정 토큰은 넣지 않음)
 ipcMain.handle("launch:copy-crash", () => {
@@ -1487,7 +1489,7 @@ async function installProject(projectId, kind, seen = new Set()) {
   await download(file.url, path.join(DIRS[kind], fileName), (p) =>
     send("dl:progress", { id: projectId, pct: Math.round(p) })
   );
-  setInstalledMeta(fileName, { projectId: realId, slug: project.slug || null, title: project.title, icon: project.icon_url || null, kind });
+  setInstalledMeta(fileName, { projectId: realId, versionId: version.id, slug: project.slug || null, title: project.title, icon: project.icon_url || null, kind });
   const installed = [project.title];
 
   // 모드는 꼭 필요한 의존 모드(Fabric API 등)도 같이
@@ -3091,11 +3093,198 @@ async function removeModChecker() {
   store.delete("modcheckerMeta");
 }
 
+// ─── 모드 버전 맞추기 (올리기 · 낮추기) ───────────────────────────────────────
+// 모드끼리 버전이 안 맞을 때(A 가 B 의 새 버전을 요구 / A 가 지금 B 버전과 충돌) Modrinth 에서
+//   ① B 를 맞는 버전으로 바꾸기(올리기 · 낮추기) → 안 되면 ② A 를 맞는 버전으로 바꾸기(대개 낮추기)
+// 후보 jar 를 실제로 받아서 fabric.mod.json 으로 확인한 뒤에만 바꿈. 사람이 직접 고른 버전(pin)은 건드리지 않음.
+const MOD_TMP = path.join(ROOT, "mod-candidates");
+async function sha1File(file) {
+  return crypto.createHash("sha1").update(await fsp.readFile(file)).digest("hex");
+}
+// 깔린 jar → Modrinth 프로젝트 id (설치 기록에 없으면 파일 해시로 찾음)
+async function projectOfFile(fileName) {
+  const base = plain(fileName);
+  const meta = installedMeta()[base];
+  if (meta?.projectId) return { projectId: meta.projectId, versionId: meta.versionId || null };
+  try {
+    const v = await mr(`/version_file/${await sha1File(path.join(DIRS.mod, fileName))}?algorithm=sha1`);
+    if (v?.project_id) {
+      const p = await mr(`/project/${v.project_id}`).catch(() => ({}));
+      setInstalledMeta(base, { ...(meta || {}), projectId: v.project_id, versionId: v.id, slug: p.slug || null, title: meta?.title || p.title || base, icon: meta?.icon || p.icon_url || null, kind: "mod" });
+      return { projectId: v.project_id, versionId: v.id };
+    }
+  } catch (_) {}
+  return null;
+}
+async function modVersionsOf(projectId) {
+  const q = new URLSearchParams({ game_versions: JSON.stringify([SERVER.mcVersion]), loaders: JSON.stringify(["fabric"]) });
+  const list = await mr(`/project/${encodeURIComponent(projectId)}/version?${q}`);
+  return list.sort((a, b) => new Date(b.date_published) - new Date(a.date_published));
+}
+// 후보 버전 jar 를 받아서 정보 읽기 (받은 건 잠깐 모아 둠)
+async function fetchCandidate(version) {
+  const file = version.files.find((f) => f.primary) || version.files[0];
+  if (!file) return null;
+  const dest = path.join(MOD_TMP, version.id + "-" + safeName(file.filename));
+  if (!fs.existsSync(dest)) await download(file.url, dest);
+  const info = MODCOMPAT.readMod(dest);
+  return info ? { path: dest, fileName: safeName(file.filename), info, version } : null;
+}
+// 깔린 oldFile 을 후보로 바꿔 넣음 (예전 파일은 지움)
+async function swapModFile(oldFile, cand, projectId, why) {
+  const oldBase = plain(oldFile);
+  const meta = installedMeta()[oldBase] || {};
+  await fsp.copyFile(cand.path, path.join(DIRS.mod, cand.fileName));
+  if (cand.fileName !== oldFile) await fsp.rm(path.join(DIRS.mod, oldFile), { force: true });
+  if (cand.fileName !== oldBase) setInstalledMeta(oldBase, null);
+  setInstalledMeta(cand.fileName, { ...meta, projectId, versionId: cand.version.id, title: meta.title || cand.info.name, kind: "mod" });
+  log(`[버전 맞추기] ${cand.info.name}: ${oldFile} → ${cand.fileName} (${why})`);
+}
+async function currentModSet() {
+  const files = (await modFiles()).filter((f) => !/\.disabled$/i.test(f));
+  return files.map((f) => ({ file: f, info: MODCOMPAT.readMod(path.join(DIRS.mod, f)) }));
+}
+// set 에서 file 을 cand 로 바꿨을 때, 그 모드 · 상대 모드에 걸린 문제가 다 풀리고 새 문제도 없는지
+function candidateOk(mods, file, cand, watch) {
+  const next = mods.map((m) => (m.file === file ? { file: "cand:" + cand.fileName, info: cand.info } : m));
+  const touched = new Set([...watch.map((w) => (w === file ? "cand:" + cand.fileName : w))]);
+  touched.add("cand:" + cand.fileName);
+  const vp = MODCOMPAT.findVersionProblems(next).filter((p) => touched.has(p.file) || touched.has(p.otherFile));
+  const inc = MODCOMPAT.findIncompatible(next, SERVER.mcVersion).filter((b) => b.file === "cand:" + cand.fileName);
+  return !vp.length && !inc.length;
+}
+// file 의 프로젝트에서, 바꿨을 때 문제가 풀리는 버전 찾기 (최신부터, 받는 건 최대 6개)
+async function findFixingVersion(mods, file, watch) {
+  const pr = await projectOfFile(file);
+  if (!pr) return null;
+  if ((store.get("pinnedVersions") || {})[pr.projectId]) return null; // 사람이 고른 버전은 그대로
+  const versions = (await modVersionsOf(pr.projectId)).filter((v) => v.id !== pr.versionId);
+  let tried = 0;
+  for (const v of versions) {
+    if (tried >= 6) break;
+    tried++;
+    try {
+      const cand = await fetchCandidate(v);
+      if (cand && candidateOk(mods, file, cand, watch)) return { cand, projectId: pr.projectId };
+    } catch (err) {
+      log(`[버전 맞추기] 후보 확인 실패 ${v.version_number}: ` + (err?.message || err));
+    }
+  }
+  return null;
+}
+async function resolveVersionProblems() {
+  const changed = [];
+  const unresolved = [];
+  const done = new Set();
+  for (let round = 0; round < 4; round++) {
+    const mods = await currentModSet();
+    const probs = MODCOMPAT.findVersionProblems(mods).filter((p) => !done.has(p.file + "|" + p.otherFile));
+    if (!probs.length) break;
+    const p = probs[0];
+    done.add(p.file + "|" + p.otherFile);
+    const watch = [p.file, p.otherFile];
+    progress("fabric", 82, `모드 버전 맞추는 중: ${p.otherName} · ${p.name}`);
+    // ① 상대(B) 바꾸기 → ② 요구하는 쪽(A) 바꾸기
+    let fix = await findFixingVersion(mods, p.otherFile, watch).catch(() => null);
+    let target = p.otherFile;
+    if (!fix) { fix = await findFixingVersion(mods, p.file, watch).catch(() => null); target = p.file; }
+    if (!fix) { unresolved.push(p); continue; }
+    const before = mods.find((m) => m.file === target)?.info?.version || "";
+    await swapModFile(target, fix.cand, fix.projectId, p.kind === "old" ? `${p.name} 가 ${p.dep} ${[].concat(p.pred).join(" ")} 필요` : `${p.name} 와 충돌`);
+    changed.push(`${fix.cand.info.name} ${before} → ${fix.cand.info.version}`);
+  }
+  await fsp.rm(MOD_TMP, { recursive: true, force: true }).catch(() => {});
+  return { changed, unresolved };
+}
+
+// 설치됨 탭: 모드 버전 목록 · 바꾸기
+ipcMain.handle("modver:list", async (_e, fileName) => {
+  try {
+    const pr = await projectOfFile(safeName(fileName));
+    if (!pr) return { ok: false, error: "Modrinth 에서 이 모드를 찾지 못했습니다. (직접 넣은 파일은 버전을 바꿀 수 없습니다)" };
+    const versions = await modVersionsOf(pr.projectId);
+    const pinned = (store.get("pinnedVersions") || {})[pr.projectId] || null;
+    return {
+      ok: true,
+      projectId: pr.projectId,
+      current: pr.versionId,
+      pinned,
+      versions: versions.slice(0, 40).map((v) => ({ id: v.id, number: v.version_number, type: v.version_type, date: v.date_published })),
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+ipcMain.handle("modver:set", async (_e, fileName, versionId, pin = true) => {
+  if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 바꿔 주십시오." };
+  try {
+    const name = safeName(fileName);
+    const pr = await projectOfFile(name);
+    if (!pr) return { ok: false, error: "Modrinth 에서 이 모드를 찾지 못했습니다." };
+    const v = await mr(`/version/${encodeURIComponent(versionId)}`);
+    if (v.project_id !== pr.projectId) return { ok: false, error: "다른 모드의 버전입니다." };
+    const cand = await fetchCandidate(v);
+    if (!cand) return { ok: false, error: "파일을 받지 못했습니다." };
+    const wasOff = /\.disabled$/i.test(name);
+    await swapModFile(name, cand, pr.projectId, "직접 고름");
+    if (wasOff) await fsp.rename(path.join(DIRS.mod, cand.fileName), path.join(DIRS.mod, cand.fileName + ".disabled")).catch(() => {});
+    const pins = store.get("pinnedVersions") || {};
+    if (pin) pins[pr.projectId] = versionId; else delete pins[pr.projectId];
+    store.set("pinnedVersions", pins);
+    await fsp.rm(MOD_TMP, { recursive: true, force: true }).catch(() => {});
+    // 바꾼 뒤 다른 모드와 안 맞으면 알려 줌
+    const probs = MODCOMPAT.findVersionProblems(await currentModSet()).filter((p) => p.file === cand.fileName || p.otherFile === cand.fileName);
+    const warn = probs.length ? `이 버전은 ${probs.map((p) => (p.file === cand.fileName ? p.otherName : p.name)).slice(0, 3).join(", ")} 와(과) 맞지 않을 수 있습니다.` : null;
+    return { ok: true, version: cand.info.version, warn };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+ipcMain.handle("modver:unpin", async (_e, fileName) => {
+  const pr = await projectOfFile(safeName(fileName)).catch(() => null);
+  if (pr) { const pins = store.get("pinnedVersions") || {}; delete pins[pr.projectId]; store.set("pinnedVersions", pins); }
+  return { ok: true };
+});
+// 오류 해결: 버전 맞추기 + 켜질 수 없는 모드 끄기 (게임이 "호환되지 않는 모드"로 꺼졌을 때 알림 버튼)
+ipcMain.handle("compat:fix", async () => {
+  if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 해 주십시오." };
+  try {
+    const r = await resolveVersionProblems();
+    const off = [];
+    for (const p of r.unresolved) {
+      if (!fs.existsSync(path.join(DIRS.mod, p.file))) continue;
+      await fsp.rename(path.join(DIRS.mod, p.file), path.join(DIRS.mod, p.file + ".disabled")).catch(() => {});
+      off.push(p.name);
+    }
+    send("neogul:updated", {});
+    return { ok: true, changed: r.changed, disabled: off };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
 // PLAY 직전: 켜질 수 없는 모드(다른 마크 버전용 · 필요한 모드가 없는 것)를 꺼 둠(.disabled).
 // 그대로 두면 Fabric 이 "호환되지 않는 모드가 있습니다" 창만 띄우고 게임이 안 켜짐. 지우지는 않음.
 // 우리가 끈 걸 사람이 설치됨 탭에서 다시 켰으면 그 뜻을 따름(다시 끄지 않음).
 async function disableIncompatibleMods() {
   try {
+    // 모드끼리 버전이 안 맞으면 먼저 맞는 버전으로 바꿔 봄(올리기 · 낮추기). 안 되면 아래에서 끔.
+    try {
+      const r = await resolveVersionProblems();
+      if (r.changed.length) send("toast", { msg: `모드 버전을 맞췄습니다: ${r.changed.slice(0, 3).join(", ")}${r.changed.length > 3 ? " 외" : ""}`, kind: "ok" });
+      const memo0 = store.get("compatDisabled") || {};
+      const off = [];
+      for (const p of r.unresolved) {
+        if (p.file.startsWith(BUILTIN_PREFIX) || memo0[p.file] || !fs.existsSync(path.join(DIRS.mod, p.file))) continue;
+        await fsp.rename(path.join(DIRS.mod, p.file), path.join(DIRS.mod, p.file + ".disabled")).catch(() => {});
+        memo0[p.file] = `${p.otherName} ${p.otherVersion} 와 버전이 맞지 않음`;
+        off.push(p.name);
+        log(`[호환 검사] 끔: ${p.file} - ${memo0[p.file]}`);
+      }
+      if (off.length) { store.set("compatDisabled", memo0); send("toast", { msg: `버전이 맞는 파일이 없어 ${off.join(", ")} 를 꺼 두었습니다. 설치됨 탭에서 버전을 바꿀 수 있습니다.`, kind: "err" }); }
+    } catch (err) {
+      log("[버전 맞추기] 실패(그대로 진행): " + (err?.message || err));
+    }
     const files = (await modFiles()).filter((f) => !/\.disabled$/i.test(f));
     const mods = files.map((f) => ({ file: f, info: MODCOMPAT.readMod(path.join(DIRS.mod, f)) }));
     const memo = store.get("compatDisabled") || {};

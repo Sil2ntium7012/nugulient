@@ -43,6 +43,10 @@ contextBridge.exposeInMainWorld("nugul", {
     toggle: (kind, fileName) => invoke("installed:toggle", kind, fileName),
     remove: (kind, fileName) => invoke("installed:remove", kind, fileName),
     addFiles: (kind) => invoke("installed:add-files", kind),
+    versions: (fileName) => invoke("modver:list", fileName),
+    setVersion: (fileName, versionId) => invoke("modver:set", fileName, versionId),
+    unpin: (fileName) => invoke("modver:unpin", fileName),
+    fixCompat: () => invoke("compat:fix"),
   },
 
   apply: {

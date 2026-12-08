@@ -82,6 +82,7 @@ function parseModJson(zip) {
     name: String(j.name || j.id || ""),
     version: String(j.version || ""),
     depends: j.depends && typeof j.depends === "object" ? j.depends : {},
+    breaks: j.breaks && typeof j.breaks === "object" ? j.breaks : {},
     provides: [String(j.id || ""), ...(Array.isArray(j.provides) ? j.provides.map(String) : [])].filter(Boolean),
     jars: Array.isArray(j.jars) ? j.jars.map((n) => String(n.file || "")).filter(Boolean) : [],
   };
@@ -95,7 +96,7 @@ function collectNested(zip, info, out, depth) {
       const iz = new AdmZip(inner.getData());
       const ii = parseModJson(iz);
       if (!ii) continue;
-      out.push({ id: ii.id, name: ii.name, depends: ii.depends, provides: ii.provides, awNamespace: ii.awNamespace });
+      out.push({ id: ii.id, name: ii.name, version: ii.version, depends: ii.depends, breaks: ii.breaks, provides: ii.provides, awNamespace: ii.awNamespace });
       collectNested(iz, ii, out, depth + 1);
     } catch (_) {}
   }
@@ -107,7 +108,7 @@ function readMod(file) {
     if (!info) return null;
     const nested = [];
     collectNested(zip, info, nested, 1);
-    return { id: info.id, name: info.name, version: info.version, depends: info.depends, provides: info.provides, awNamespace: info.awNamespace, nested };
+    return { id: info.id, name: info.name, version: info.version, depends: info.depends, breaks: info.breaks, provides: info.provides, awNamespace: info.awNamespace, nested };
   } catch (_) {
     return null;
   }
@@ -172,4 +173,42 @@ function findIncompatible(mods, mcVersion, opts = {}) {
   return [...bad.values()];
 }
 
-module.exports = { matches, readMod, findIncompatible };
+
+// 모드끼리 버전이 안 맞는 것 (Fabric "호환되지 않는 모드" 창의 대부분):
+//   kind "old"    : A 가 B 의 더 새(또는 다른) 버전을 요구함   (depends)
+//   kind "breaks" : A 가 지금 깔린 B 버전과는 같이 못 씀        (breaks)
+// mods: [{ file, info }] → [{ file, name, dep, pred, kind, otherFile, otherName, otherVersion }]
+// 판단이 애매하면(버전을 못 읽음) 넘어감.
+function findVersionProblems(mods) {
+  const prov = new Map(); // id → { file, name, version }
+  for (const m of mods) {
+    if (!m.info) continue;
+    for (const p of m.info.provides) if (!prov.has(p)) prov.set(p, { file: m.file, name: m.info.name, version: m.info.version });
+    for (const n of m.info.nested || []) for (const p of n.provides) if (!prov.has(p)) prov.set(p, { file: m.file, name: n.name, version: n.version });
+  }
+  const out = [];
+  const check = (m, info) => {
+    for (const [dep, pred] of Object.entries(info.depends || {})) {
+      if (ALWAYS.has(dep)) continue;
+      const o = prov.get(dep);
+      if (!o || o.file === m.file || !parseVer(o.version)) continue;
+      if (!matches(pred, o.version)) out.push({ file: m.file, name: info.name, dep, pred, kind: "old", otherFile: o.file, otherName: o.name, otherVersion: o.version });
+    }
+    for (const [dep, pred] of Object.entries(info.breaks || {})) {
+      const o = prov.get(dep);
+      if (!o || o.file === m.file || !parseVer(o.version)) continue;
+      const list = Array.isArray(pred) ? pred : [pred];
+      // breaks 는 "맞으면 문제" - 확실히 맞을 때만 (모름이면 넘어감)
+      const hit = list.some((p) => String(p).trim().split(/\s+/).filter(Boolean).every((t) => matchTerm(t, parseVer(o.version)) === true));
+      if (hit) out.push({ file: m.file, name: info.name, dep, pred, kind: "breaks", otherFile: o.file, otherName: o.name, otherVersion: o.version });
+    }
+  };
+  for (const m of mods) {
+    if (!m.info) continue;
+    check(m, m.info);
+    for (const n of m.info.nested || []) check(m, n);
+  }
+  return out;
+}
+
+module.exports = { matches, readMod, findIncompatible, findVersionProblems, parseVer };

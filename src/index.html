@@ -480,6 +480,21 @@
   </div>
 </div>
 
+<!-- 모드 버전 바꾸기 -->
+<div class="modal" id="modVerModal" hidden>
+  <div class="modal-card importer">
+    <button class="modal-x" data-close><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+    <h2 id="mvTitle">버전 바꾸기</h2>
+    <p class="muted small">26.1.2 용 버전만 보입니다. 고른 버전은 고정되어, 런처가 버전을 맞출 때도 바꾸지 않습니다.</p>
+    <div class="imp-list" id="mvList"></div>
+    <div class="imp-actions">
+      <button class="btn ghost sm" id="mvUnpin" hidden>고정 풀기 (런처가 맞추게 두기)</button>
+      <span class="grow"></span>
+      <button class="btn ghost" data-close>닫기</button>
+    </div>
+  </div>
+</div>
+
 <!-- 폰트 리소스팩 만들기 -->
 <div class="modal" id="fontPackModal" hidden>
   <div class="modal-card importer">
