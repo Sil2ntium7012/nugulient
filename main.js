@@ -881,6 +881,20 @@ function diagnoseCrash(code) {
   return { reason, hint, code, fixable };
 }
 // 문의할 때 붙여 넣을 내용: 런처 · PC 정보 + 게임이 마지막으로 남긴 줄 (계정 토큰은 넣지 않음)
+// 게임을 켜기 전 실패 이유 → 사람 말
+function launchFailText(raw, fallback) {
+  const t = String(raw || "");
+  if (/ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|getaddrinfo|socket hang up|network|fetch failed|timeout/i.test(t))
+    return "게임 파일을 받지 못했습니다. 인터넷 연결을 확인해 주십시오. (마인크래프트 서버에 닿지 않음)";
+  if (/EPERM|EACCES|EBUSY|operation not permitted|access is denied|액세스가 거부/i.test(t))
+    return "파일을 쓰지 못했습니다. 백신(보안 프로그램)이 막고 있을 수 있습니다. %APPDATA%\\Nugulient 폴더를 예외로 넣어 주십시오.";
+  if (/ENOSPC|no space/i.test(t)) return "디스크 공간이 모자랍니다. C 드라이브 공간을 비워 주십시오.";
+  if (/java|javaw|is not recognized|지정된 파일|cannot find/i.test(t))
+    return "자바를 실행하지 못했습니다. '오류 해결'을 눌러 자바를 다시 받아 주십시오.";
+  if (/Unexpected end|invalid|corrupt|zip|JSON/i.test(t))
+    return "게임 파일이 깨졌습니다. '오류 해결'을 눌러 다시 받아 주십시오.";
+  return fallback || ("게임을 실행하지 못했습니다." + (t ? ` (${t.slice(0, 120)})` : "") + " '오류 해결'을 눌러 보십시오.");
+}
 // 오류 해결(아무 말 없이 꺼질 때): 자바 · 게임 본체 · 에셋 목록을 지워서 다음 PLAY 때 새로 받게 함 (모드 · 설정 · 월드는 그대로)
 ipcMain.handle("launch:repair", async () => {
   if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 해 주십시오." };
@@ -975,9 +989,12 @@ ipcMain.handle("launch:start", async () => {
       for (const l of text.split(/\r?\n/)) { gameTail.push(l); if (gameTail.length > 500) gameTail.shift(); }
       watchRecommend(text);
     });
+    let mclcFail = null; // 게임을 켜기도 전에 실패한 이유 (자바 확인 실패 · 파일 받기 실패 등)
     launcher.on("debug", (line) => {
       const text = String(line).trimEnd();
       log("[debug] " + text);
+      const fm = text.match(/Couldn't start Minecraft due to: (.+)|Failed to start due to (.+?), closing/);
+      if (fm) mclcFail = fm[1] || fm[2];
       if (/error|fail|exception|denied|cannot|ENOENT|EPERM|EACCES/i.test(text)) { gameTail.push("[런처] " + text); if (gameTail.length > 500) gameTail.shift(); }
     });
     launcher.on("close", (code) => {
@@ -1003,16 +1020,20 @@ ipcMain.handle("launch:start", async () => {
         mainWindow.show();
         mainWindow.focus();
       }
-      const diag = code && code !== 0 ? diagnoseCrash(code) : null;
+      // 켜기도 전에 실패한 경우는 아래 실행 실패 알림 하나로만 알림
+      const diag = code && code !== 0 && !mclcFail ? diagnoseCrash(code) : null;
       if (diag) log("[진단] " + diag.reason);
-      send("launch:closed", { code, diag });
+      send("launch:closed", { code, diag, early: !!mclcFail });
     });
 
     progress("game", 0, "게임 파일 확인 중");
     gameProcess = await launcher.launch(opts);
     startNowPlayingBridge(GAME_DIR); // 듣고 있는 노래를 게임 폴더에 적어 줌 (모드가 읽음)
     startReloginWatcher(GAME_DIR); // 게임 안 [세션 새로고침 후 재접속] 요청 처리
-    if (!gameProcess) throw new Error("게임을 실행하지 못했습니다. 로그를 확인해 주십시오.");
+    if (!gameProcess) {
+      log("[실행] 게임을 켜기 전에 실패: " + (mclcFail || "이유 없음"));
+      throw Object.assign(new Error(launchFailText(mclcFail)), { repairable: true });
+    }
     progress("done", 100, "너굴마을로 접속 중");
     send("launch:started", {});
     if (s.hideOnLaunch) setTimeout(() => mainWindow?.hide(), 2500);
@@ -1020,7 +1041,8 @@ ipcMain.handle("launch:start", async () => {
   } catch (err) {
     log("[실행] 실패: " + (err?.stack || err));
     gameProcess = null;
-    return { ok: false, error: String(err?.message || err) };
+    const msg = err?.repairable ? String(err.message) : launchFailText(String(err?.message || err), String(err?.message || err));
+    return { ok: false, error: msg, repairable: true };
   } finally {
     launching = false;
   }

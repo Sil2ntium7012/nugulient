@@ -194,7 +194,14 @@ $("#playBtn").addEventListener("click", async () => {
   }
   if (!r.ok) {
     setPlayState("idle");
-    toast(r.error || "실행하지 못했습니다.", "err");
+    if (!r.repairable) return toast(r.error || "실행하지 못했습니다.", "err");
+    // 로그 파일을 찾아보라고 하지 않고, 버튼으로 바로 해결 · 복사
+    toastAction(r.error || "실행하지 못했습니다.", "오류 해결", async () => {
+      const f = await api.launch.repair();
+      if (!f.ok) return toast(f.error || "해결하지 못했습니다.", "err");
+      toast("자바 · 게임 파일을 지웠습니다. PLAY 를 누르면 새로 받습니다.", "ok");
+    });
+    setTimeout(() => toastAction("원인을 보내 주실 때는 이 버튼을 눌러 디스코드에 붙여 넣어 주십시오.", "오류 내용 복사", async () => { await api.launch.copyCrash(); toast("복사했습니다.", "ok"); }), 400);
   }
 });
 
@@ -211,11 +218,11 @@ api.launch.onStarted(() => {
   setPlayState("running");
 });
 let crashToast = null;
-api.launch.onClosed(({ code, diag }) => {
+api.launch.onClosed(({ code, diag, early }) => {
   running = false;
   setPlayState("idle");
   if (crashToast) { crashToast.remove(); crashToast = null; }
-  if (code && code !== 0) {
+  if (code && code !== 0 && !early) {
     // 원인을 짚어 주고, 문의할 때 붙여 넣을 내용을 버튼 하나로 복사
     if (diag?.fixable === "repair") {
       crashToast = toastAction(`${diag.reason} ${diag.hint}`, "오류 해결", async () => {
