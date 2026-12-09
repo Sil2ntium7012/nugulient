@@ -147,6 +147,10 @@ try {
 } catch (_) {}
 function log(msg) {
   try {
+    const t = String(msg);
+    if (/^\[(실행|자바|debug|내장 모드|호환 검사|버전 맞추기|진단|로그인|가져오기)\]|^게임 종료/.test(t)) { launcherTail.push(t.slice(0, 300)); if (launcherTail.length > 60) launcherTail.shift(); }
+  } catch (_) {}
+  try {
     fs.appendFileSync(LOG_PATH, `[${new Date().toISOString()}] ${msg}\n`);
   } catch (_) {}
 }
@@ -633,13 +637,39 @@ function findFile(dir, names) {
 function javaIn(dir) {
   return process.platform === "win32" ? findFile(dir, ["javaw.exe"]) || findFile(dir, ["java.exe"]) : findFile(dir, ["java"]);
 }
+// 자바가 실제로 켜지는지 (덜 풀린 압축 · 백신이 지운 파일이면 게임이 아무 말 없이 바로 꺼짐)
+function javaWorks(bin) {
+  return new Promise((resolve) => {
+    try {
+      const exe = process.platform === "win32" ? path.join(path.dirname(bin), "java.exe") : bin;
+      const p = require("child_process").spawn(fs.existsSync(exe) ? exe : bin, ["-version"], { windowsHide: true });
+      let out = "";
+      p.stderr.on("data", (d) => (out += d));
+      p.stdout.on("data", (d) => (out += d));
+      const t = setTimeout(() => { try { p.kill(); } catch (_) {} resolve(false); }, 20000);
+      p.on("error", (err) => { clearTimeout(t); log("[자바] 실행 확인 실패: " + (err?.message || err)); resolve(false); });
+      p.on("close", (code) => {
+        clearTimeout(t);
+        if (code !== 0) log(`[자바] 실행 확인 실패 (코드 ${code}): ${out.trim().slice(0, 300)}`);
+        resolve(code === 0);
+      });
+    } catch (err) {
+      log("[자바] 실행 확인 실패: " + (err?.message || err));
+      resolve(false);
+    }
+  });
+}
 async function ensureJava() {
   const own = path.join(ROOT, "runtime", `jre-${JAVA_VERSION}`);
   const existing = javaIn(own);
-  if (existing) return existing;
-  // 노바 클라이언트가 이미 받아둔 자바가 있으면 그대로 씀 (다시 안 받음)
+  if (existing) {
+    if (await javaWorks(existing)) return existing;
+    log("[자바] 받아 둔 자바가 켜지지 않아 다시 받음");
+    await fsp.rm(own, { recursive: true, force: true }).catch(() => {});
+  }
+  // 노바 클라이언트가 이미 받아둔 자바가 있으면 그대로 씀 (다시 안 받음) - 켜질 때만
   const novaJava = javaIn(path.join(app.getPath("appData"), "NovaClient", "runtime", `jre-${JAVA_VERSION}`));
-  if (novaJava) return novaJava;
+  if (novaJava && (await javaWorks(novaJava))) return novaJava;
 
   const osKey = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux";
   const arch = process.arch === "arm64" ? "aarch64" : "x64";
@@ -655,6 +685,7 @@ async function ensureJava() {
   const bin = javaIn(own);
   if (!bin) throw new Error("자바를 설치하지 못했습니다.");
   if (process.platform !== "win32") fs.chmodSync(bin, 0o755);
+  if (!(await javaWorks(bin))) throw new Error("받은 자바가 켜지지 않습니다. 백신(보안 프로그램)이 막고 있는지 확인해 주십시오.");
   return bin;
 }
 
@@ -800,6 +831,8 @@ let gameProcess = null;
 // ─── 게임이 비정상 종료됐을 때 원인 짚기 ─────────────────────────────────────
 // 게임이 마지막으로 내놓은 줄들에서 흔한 원인을 찾아 사람 말로 알려 줌. 못 찾으면 로그를 보내 달라고 안내.
 const gameTail = [];
+const launcherTail = []; // 게임 출력이 아닌 런처 자신의 기록 (자바 · 다운로드 · 실행 실패 등)
+let lastExitCode = null;
 let gameStartedAt = 0;
 function diagnoseCrash(code) {
   const text = gameTail.join("\n");
@@ -837,9 +870,10 @@ function diagnoseCrash(code) {
   } else if (has(/crash-reports[\\/](crash-[^\s]+\.txt)/)) {
     reason = "게임이 실행 중에 오류로 꺼졌습니다.";
     hint = "아래 '오류 내용 복사'를 눌러 디스코드에 붙여 주시면 원인을 찾을 수 있습니다.";
-  } else if (Date.now() - gameStartedAt < 20000 && gameTail.length < 5) {
+  } else if (gameTail.filter((l) => !l.startsWith("[런처]")).length < 5) {
     reason = "게임이 켜지자마자 꺼졌습니다 (게임이 아무 말도 남기지 않음).";
-    hint = "백신 · 보안 프로그램이 막았거나 자바가 실행되지 않은 경우가 많습니다. '오류 내용 복사'를 눌러 보내 주십시오.";
+    hint = "게임 파일이나 자바가 덜 받아졌거나 백신이 막은 경우가 많습니다. '오류 해결'을 누르면 자바 · 게임 파일을 다시 받을 준비를 합니다.";
+    fixable = "repair";
   } else {
     reason = "게임이 비정상적으로 꺼졌습니다.";
     hint = "'오류 내용 복사'를 눌러 디스코드에 붙여 주시면 원인을 찾을 수 있습니다.";
@@ -847,13 +881,29 @@ function diagnoseCrash(code) {
   return { reason, hint, code, fixable };
 }
 // 문의할 때 붙여 넣을 내용: 런처 · PC 정보 + 게임이 마지막으로 남긴 줄 (계정 토큰은 넣지 않음)
+// 오류 해결(아무 말 없이 꺼질 때): 자바 · 게임 본체 · 에셋 목록을 지워서 다음 PLAY 때 새로 받게 함 (모드 · 설정 · 월드는 그대로)
+ipcMain.handle("launch:repair", async () => {
+  if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 해 주십시오." };
+  const rm = (p) => fsp.rm(p, { recursive: true, force: true }).catch(() => {});
+  await rm(path.join(ROOT, "runtime"));
+  await rm(path.join(GAME_DIR, "versions", SERVER.mcVersion));
+  const fid = store.get("fabricVersionId");
+  if (fid) await rm(path.join(GAME_DIR, "versions", fid));
+  store.delete("fabricVersionId");
+  await rm(path.join(GAME_DIR, "assets", "indexes"));
+  await rm(path.join(GAME_DIR, "natives"));
+  log("[실행] 오류 해결: 자바 · 게임 파일을 지움 (다음 PLAY 때 새로 받음)");
+  return { ok: true };
+});
 ipcMain.handle("launch:copy-crash", () => {
   const os2 = require("os");
   const files = (() => { try { return fs.readdirSync(DIRS.mod).filter((n) => /\.jar$/i.test(n)); } catch (_) { return []; } })();
   const head = [
     `너굴라이언트 ${APP_VERSION} · ${os2.version?.() || os2.release()} · RAM ${Math.round(os2.totalmem() / 1024 ** 3)}GB · 설정 메모리 ${getSettings().memoryGB}GB`,
-    `CPU ${os2.cpus()[0]?.model || "?"}`,
+    `CPU ${(os2.cpus()[0]?.model || "?").trim()} · 종료 코드 ${lastExitCode ?? "?"}`,
     `모드 ${files.length}개: ${files.join(", ")}`,
+    "──── 런처 기록 ────",
+    ...launcherTail.slice(-25),
     "──── 게임이 마지막으로 남긴 줄 ────",
   ];
   const tail = gameTail.slice(-120).map((l) => l.replace(/(--accessToken[ ,]+)\S+/g, "$1***").replace(/eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "***"));
@@ -925,9 +975,14 @@ ipcMain.handle("launch:start", async () => {
       for (const l of text.split(/\r?\n/)) { gameTail.push(l); if (gameTail.length > 500) gameTail.shift(); }
       watchRecommend(text);
     });
-    launcher.on("debug", (line) => log("[debug] " + String(line).trimEnd()));
+    launcher.on("debug", (line) => {
+      const text = String(line).trimEnd();
+      log("[debug] " + text);
+      if (/error|fail|exception|denied|cannot|ENOENT|EPERM|EACCES/i.test(text)) { gameTail.push("[런처] " + text); if (gameTail.length > 500) gameTail.shift(); }
+    });
     launcher.on("close", (code) => {
       log("게임 종료, 코드 " + code);
+      lastExitCode = code;
       gameProcess = null;
       stopNowPlayingBridge();
       stopReloginWatcher();

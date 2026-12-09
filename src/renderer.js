@@ -217,7 +217,15 @@ api.launch.onClosed(({ code, diag }) => {
   if (crashToast) { crashToast.remove(); crashToast = null; }
   if (code && code !== 0) {
     // 원인을 짚어 주고, 문의할 때 붙여 넣을 내용을 버튼 하나로 복사
-    if (diag?.fixable) {
+    if (diag?.fixable === "repair") {
+      crashToast = toastAction(`${diag.reason} ${diag.hint}`, "오류 해결", async () => {
+        crashToast = null;
+        const f = await api.launch.repair();
+        if (!f.ok) return toast(f.error || "해결하지 못했습니다.", "err");
+        toast("자바 · 게임 파일을 지웠습니다. PLAY 를 누르면 새로 받습니다. 그래도 안 되면 백신에서 너굴라이언트 폴더를 예외로 넣어 주십시오.", "ok");
+      });
+      setTimeout(() => toastAction("원인을 보내 주실 때는 이 버튼을 눌러 붙여 넣어 주십시오.", "오류 내용 복사", async () => { await api.launch.copyCrash(); toast("복사했습니다.", "ok"); }), 400);
+    } else if (diag?.fixable) {
       crashToast = toastAction(`${diag.reason} ${diag.hint}`, "오류 해결", async () => {
         crashToast = null;
         toast("모드 버전을 맞추는 중…");
