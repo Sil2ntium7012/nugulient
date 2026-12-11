@@ -1003,6 +1003,7 @@ ipcMain.handle("launch:start", async () => {
       gameProcess = null;
       stopNowPlayingBridge();
       stopReloginWatcher();
+      stopRecordWatcher();
       if (pendingAutoInstall && updateState.status === "ready") {
         pendingAutoInstall = false;
         autoInstallSoon(updateState.version);
@@ -1030,6 +1031,7 @@ ipcMain.handle("launch:start", async () => {
     gameProcess = await launcher.launch(opts);
     startNowPlayingBridge(GAME_DIR); // 듣고 있는 노래를 게임 폴더에 적어 줌 (모드가 읽음)
     startReloginWatcher(GAME_DIR); // 게임 안 [세션 새로고침 후 재접속] 요청 처리
+    startRecordWatcher(GAME_DIR, gameProcess && gameProcess.pid); // 게임 안 [녹화] 요청 처리
     if (!gameProcess) {
       log("[실행] 게임을 켜기 전에 실패: " + (mclcFail || "이유 없음"));
       throw Object.assign(new Error(launchFailText(mclcFail)), { repairable: true });
@@ -3080,6 +3082,231 @@ async function reloginRefresh(runRoot) {
   } catch (err) {
     log("[세션 새로고침] 실패: " + loginErrorCode(err));
   }
+}
+
+// ─── 녹화 (게임 안 [녹화] 버튼) ─ Nova Client 와 같은 방식 ──────────────────
+const modIoReadPath = (root, name) => { const [luna, nova] = modIoPaths(root, name); return fs.existsSync(luna) ? luna : nova; };
+// 49-76차(모드 6-5 "녹화"): ffmpeg를 런처가 받아 두고, 모드가 부탁하면 게임 창을 녹화함
+// ----------------------------------------------------------------------------
+// 49-72차의 GIF 녹화는 60fps·720p·무제한을 물리적으로 못 함(1분에 수 GB). 사용자 결정으로 ffmpeg.
+//
+// 왜 "런처가 창을 찍는가"(모드가 프레임을 넘기지 않고): 모드 안에서 화면을 GPU에서 읽어 오면
+// (glReadPixels) 그 순간 렌더가 멈춰서 1080p60은 프레임이 눈에 띄게 떨어짐. ffmpeg의 gdigrab은
+// 윈도우가 이미 합성해 둔 창 그림을 **런처가 띄운 별도 프로세스**에서 가져가므로 게임 프로세스에는
+// 아무 비용이 없음. "프레임 드랍 없음"이 최우선이라 이쪽이 맞음. 대가는 ffmpeg 프로세스의 CPU
+// (libx264 veryfast 1080p60 ≈ 코어 하나) - 게임 스레드가 아니라 다른 프로세스라 게임은 안 끊김.
+//
+// 흐름: 모드가 게임 폴더에 .nova-record.json {action:"start"|"stop", height, fps} 를 씀 → 런처가
+// 0.5초마다 그 파일을 봄 → start면 게임 창 제목(프로세스 id로 찾음)으로 ffmpeg gdigrab을 띄움 →
+// .nova-record-state.json {recording, since, dir, error} 를 써서 모드 HUD가 빨간 점을 그림.
+// 12시간마다 파일을 끊는 건 ffmpeg segment 먹서가 함(-segment_time 43200). 게임이 끝나면 같이 끝냄.
+//
+// ffmpeg는 gyan.dev "essentials" 빌드(~30MB, gdigrab + libx264 포함)를 tools/ffmpeg/ 에 한 번 받아 둠.
+// 실패하면 녹화만 안 될 뿐 게임엔 영향 없음(모드가 "런처가 ffmpeg를 아직 못 받았습니다"로 알림).
+const FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+let ffmpegEnsuring = null;
+
+function ffmpegExePath() {
+  const p = path.join(ROOT, "tools", "ffmpeg", "ffmpeg.exe");
+  return fs.existsSync(p) ? p : null;
+}
+
+async function ensureFfmpeg() {
+  if (process.platform !== "win32") return null;
+  if (process.platform !== "win32") return null;
+  const have = ffmpegExePath();
+  if (have) return have;
+  if (ffmpegEnsuring) return ffmpegEnsuring;
+  ffmpegEnsuring = (async () => {
+    const dir = path.join(ROOT, "tools", "ffmpeg");
+    const zip = path.join(dir, "ffmpeg.zip");
+    try {
+      log("[녹화] ffmpeg 내려받는 중: " + FFMPEG_URL);
+      await download(FFMPEG_URL, zip);
+      // zip 안의 ffmpeg-*-essentials_build/bin/ffmpeg.exe 하나만 꺼냄
+      const z = new AdmZip(zip);
+      const entry = z.getEntries().find((e) => /\/bin\/ffmpeg\.exe$/i.test(e.entryName));
+      if (!entry) throw new Error("zip 안에 ffmpeg.exe가 없음");
+      await fsp.mkdir(dir, { recursive: true });
+      await fsp.writeFile(path.join(dir, "ffmpeg.exe"), entry.getData());
+      await fsp.unlink(zip).catch(() => {});
+      log("[녹화] ffmpeg 준비됨");
+      // 게임이 이미 떠 있으면 모드에게 "이제 된다"고 알림
+      if (recordWatch && !recordWatch.proc) recordStateWrite(recordWatch.runRoot, { recording: false, error: null, ready: true });
+      return path.join(dir, "ffmpeg.exe");
+    } catch (err) {
+      log("[녹화] ffmpeg 준비 실패(녹화만 비활성): " + (err?.message || err));
+      await fsp.unlink(zip).catch(() => {});
+      return null;
+    } finally {
+      ffmpegEnsuring = null;
+    }
+  })();
+  return ffmpegEnsuring;
+}
+
+let recordWatch = null;      // { runRoot, pid, timer, proc, lastMtime }
+// 앱이 뜨고 20초 뒤에 조용히 받아 둠(첫 녹화 때 기다리지 않게). 이미 있으면 아무 일도 안 함.
+setTimeout(() => { ensureFfmpeg().catch(() => {}); }, 20000);
+
+function recordStateWrite(runRoot, state) {
+  try {
+    // ready는 항상 같이 적는다 - 모드가 "지금 눌러도 되나"를 이 값으로만 본다
+    const recBody = JSON.stringify({ ts: Date.now(), ready: !!ffmpegExePath(), ...state });
+    for (const p of modIoPaths(runRoot, "record-state.json")) {
+      try { fs.writeFileSync(p, recBody, "utf-8"); } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+// 게임 창 - 프로세스 id로 찾음(모드가 알려 줄 필요가 없음).
+// 49-314차(사용자: "녹화도 안돼"): 예전엔 창 제목(title=...)으로 찍었는데, 제목에 한글이 있으면(26.x "멀티플레이 (제3자 서버)")
+// PowerShell 출력이 CP949로 와서 글자가 깨지고 ffmpeg가 창을 못 찾았다(Error opening input: I/O error).
+// 이제 창 핸들(숫자라 깨질 일이 없음)로 찍는다(gdigrab hwnd=). 핸들을 못 얻으면 제목을 UTF-8로 받아 예전 방식.
+function windowInfoOfPid(pid) {
+  return new Promise((resolve) => {
+    try {
+      const ps = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p = Get-Process -Id " + Number(pid) +
+        " -ErrorAction SilentlyContinue; if ($p) { [string]$p.MainWindowHandle; $p.MainWindowTitle }"], { windowsHide: true });
+      let out = "";
+      ps.stdout.on("data", (d) => { out += d.toString("utf-8"); });
+      ps.on("close", () => {
+        const lines = out.split(/\r?\n/);
+        const hwnd = Number((lines[0] || "").trim()) || 0;
+        resolve({ hwnd, title: (lines[1] || "").trim() });
+      });
+      ps.on("error", () => resolve({ hwnd: 0, title: "" }));
+    } catch (_) {
+      resolve({ hwnd: 0, title: "" });
+    }
+  });
+}
+
+async function recordStart(req) {
+  const w = recordWatch;
+  // 49-314차: 시작 준비(ffmpeg 확인, 창 찾기) 중에 요청이 또 오면 ffmpeg가 여러 개 떴다 - 준비 중엔 무시
+  if (!w || w.proc || w.starting) return;
+  w.starting = true;
+  try {
+    await recordStartInner(w, req);
+  } finally {
+    w.starting = false;
+  }
+}
+
+async function recordStartInner(w, req) {
+  const ffmpeg = ffmpegExePath() || (await ensureFfmpeg());
+  if (!ffmpeg) {
+    recordStateWrite(w.runRoot, { recording: false, error: "런처가 ffmpeg를 아직 못 받았습니다" });
+    return;
+  }
+  const win = w.pid ? await windowInfoOfPid(w.pid) : { hwnd: 0, title: "" };
+  const title = win.title;
+  const height = Math.max(360, Math.min(2160, Number(req.height) || 1080));
+  const fps = Math.max(24, Math.min(120, Number(req.fps) || 60));
+  // 49-207차: 새 모드(.luna-record.json로 요청)와 옛 모드(nova-clips)는 보는 폴더가 다르다.
+  // 49-212차(사용자: "밖으로 내보내는 파일 이름에 루나/노바 다 빼"): 새 모드는 clips 폴더에 clip_<시각>.mp4
+  const outDir = path.join(w.runRoot, w.luna ? "clips" : "nova-clips");
+  try { fs.mkdirSync(outDir, { recursive: true }); } catch (_) {}
+  // 49-314차: hwnd= 를 모르는 옛 ffmpeg면 곧바로 꺼진다 - 그땐 제목, 그다음 화면 전체로 다시(req.fallback 0 → 1 → 2)
+  const step = Number(req.fallback) || 0;
+  const input = step === 0 && win.hwnd ? `hwnd=0x${win.hwnd.toString(16)}` : step <= 1 && title ? `title=${title}` : "desktop";
+  const args = [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "gdigrab", "-framerate", String(fps), "-draw_mouse", "0", "-i", input,
+    // 창이 목표보다 작으면 키우지 않음(min). 짝수 크기여야 yuv420p가 됨(-2)
+    "-vf", `scale=-2:min(ih\\,${height})`,
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-g", String(fps * 2),
+    // 12시간마다 새 파일(사용자 요청). 이름은 시작 시각
+    "-f", "segment", "-segment_time", "43200", "-reset_timestamps", "1", "-strftime", "1",
+    path.join(outDir, (w.luna ? "clip" : "nova") + "_%Y-%m-%d_%H-%M-%S.mp4"),
+  ];
+  let proc;
+  try {
+    proc = spawn(ffmpeg, args, { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  } catch (err) {
+    recordStateWrite(w.runRoot, { recording: false, error: "ffmpeg 실행 실패" });
+    log("[녹화] 실행 실패: " + (err?.message || err));
+    return;
+  }
+  w.proc = proc;
+  let errText = "";
+  proc.stderr.on("data", (d) => { errText += String(d); if (errText.length > 4000) errText = errText.slice(-4000); });
+  const startedAt = Date.now();
+  proc.on("close", (code) => {
+    if (recordWatch && recordWatch.proc === proc) recordWatch.proc = null;
+    const bad = code !== 0 && code !== null && errText.trim();
+    if (bad) log("[녹화] ffmpeg 종료 코드 " + code + ": " + errText.trim().split("\n").slice(-3).join(" | "));
+    // 49-314차: 켜자마자(3초 안) 실패했고 다른 방법이 남았으면 그걸로 다시
+    if (bad && input !== "desktop" && Date.now() - startedAt < 3000 && recordWatch === w && !w.proc) {
+      const next = input.startsWith("hwnd=") ? 1 : 2;
+      log("[녹화] 다른 방법으로 다시: " + (next === 1 ? "창 제목" : "화면 전체"));
+      recordStart({ ...req, fallback: next }).catch(() => {});
+      return;
+    }
+    // 49-322차(사용자: "끝냈을 때 저장했다는 메시지좀"): 방금 만든 영상 파일 이름을 모드에게 알려 준다(가장 최근 mp4, 시작 이후 것)
+    let saved = null;
+    if (!bad) {
+      try {
+        let best = null;
+        for (const f of fs.readdirSync(outDir)) {
+          if (!/\.mp4$/i.test(f)) continue;
+          const st = fs.statSync(path.join(outDir, f));
+          if (st.mtimeMs >= startedAt - 2000 && (!best || st.mtimeMs > best.t)) best = { f, t: st.mtimeMs, size: st.size };
+        }
+        if (best && best.size > 0) saved = best.f;
+      } catch (_) {}
+      if (saved) log("[녹화] 저장: " + path.join(outDir, saved));
+    }
+    if (w.runRoot) recordStateWrite(w.runRoot, { recording: false, error: bad ? "녹화가 끊겼습니다(런처 로그 참고)" : null, dir: outDir, saved, savedAt: saved ? Date.now() : 0 });
+  });
+  recordStateWrite(w.runRoot, { recording: true, since: Date.now(), dir: outDir, error: null, input: win.hwnd || title ? "window" : "desktop" });
+  log("[녹화] 시작: " + input + " → " + outDir + " (" + height + "p " + fps + "fps)");
+}
+
+function recordStop() {
+  const w = recordWatch;
+  if (!w || !w.proc) return;
+  try {
+    w.proc.stdin.write("q\n");   // 정상 종료 - 파일 끝(moov)을 제대로 닫음
+  } catch (_) {
+    try { w.proc.kill(); } catch (_) {}
+  }
+  setTimeout(() => { try { if (w.proc) w.proc.kill(); } catch (_) {} }, 5000);
+}
+
+function startRecordWatcher(runRoot, pid) {
+  stopRecordWatcher();
+  if (process.platform !== "win32" || !runRoot) return;
+  let reqPath = modIoReadPath(runRoot, "record.json");
+  modIoUnlinkAll(runRoot, "record.json");
+  recordStateWrite(runRoot, { recording: false, error: null, ready: !!ffmpegExePath() });
+  recordWatch = { runRoot, pid: pid || null, proc: null, lastMtime: 0, timer: null };
+  const w = recordWatch;
+  w.timer = setInterval(async () => {
+    let st;
+    try { st = fs.statSync((reqPath = modIoReadPath(runRoot, "record.json"))); } catch (_) { return; }
+    if (st.mtimeMs === w.lastMtime) return;
+    w.lastMtime = st.mtimeMs;
+    let req;
+    try { req = JSON.parse(fs.readFileSync(reqPath, "utf-8")); } catch (_) { return; }
+    w.luna = path.basename(reqPath).startsWith(".luna-");   // 49-207차: 어느 모드가 요청했는지(녹화 폴더 결정)
+    if (req.action === "start") await recordStart(req);
+    else if (req.action === "stop") recordStop();
+  }, 500);
+  // 미리 받아 둠 - 처음 누르는 순간 30MB를 기다리지 않게
+  ensureFfmpeg().catch(() => {});
+}
+
+function stopRecordWatcher() {
+  const w = recordWatch;
+  if (!w) return;
+  if (w.timer) clearInterval(w.timer);
+  recordStop();
+  modIoUnlinkAll(w.runRoot, "record.json");
+  modIoUnlinkAll(w.runRoot, "record-state.json");
+  recordWatch = null;
 }
 
 // ─── 내 클라이언트 모드(Luna's Light) · Fabric API 자동 주입 ───────
