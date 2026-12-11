@@ -187,6 +187,11 @@ $("#playBtn").addEventListener("click", async () => {
   setPlayState("launching");
   $("#ppFill").style.width = "0%";
   const r = await api.launch.start();
+  if (r.needConsent) {
+    setPlayState("idle");
+    if (await askConsent()) $("#playBtn").click();
+    return;
+  }
   if (r.needLogin) {
     setPlayState("idle");
     if (await login()) $("#playBtn").click();
@@ -1658,7 +1663,13 @@ $("#impRun").addEventListener("click", async () => {
   if (r.skipped?.length) toastAction(`26.1.2 Fabric 에서 켜질 수 없는 모드 ${r.skipped.length}개는 가져오지 않았습니다: ${r.skipped.slice(0, 3).join(", ")}${r.skipped.length > 3 ? " 외" : ""}`, "확인", () => {});
   if ($("#page-mods").classList.contains("active")) { try { renderInstalled?.(); } catch (_) {} }
 });
-setTimeout(() => openImport(true).catch(() => {}), 1500);
+// 동의 창이 떠 있으면 닫힌 뒤에 물어봄 (두 창이 겹치지 않게)
+(function waitThenImport() {
+  setTimeout(() => {
+    if (!$("#consentModal").hidden) return waitThenImport();
+    openImport(true).catch(() => {});
+  }, 1500);
+})();
 
 // ─── 폰트 리소스팩 만들기 ─────────────────────────────────────────────────────
 let FP = { filePath: null };
@@ -1726,3 +1737,42 @@ async function openModVersions(fileName, title) {
     };
   });
 }
+
+// ─── 정보 수집 동의 ───────────────────────────────────────────────────────────
+function askConsent() {
+  return new Promise((resolve) => {
+    const m = $("#consentModal");
+    const done = async (agree) => {
+      m.hidden = true;
+      await api.consent.set(agree);
+      refreshConsentState();
+      if (!agree) toast("동의하지 않으면 너굴라이언트로 게임을 시작할 수 없습니다. 설정 > 계정에서 다시 동의할 수 있습니다.", "err");
+      resolve(agree);
+    };
+    $("#consentYes").onclick = () => done(true);
+    $("#consentNo").onclick = () => done(false);
+    m.hidden = false;
+  });
+}
+async function refreshConsentState() {
+  const c = await api.consent.get().catch(() => ({ ok: false }));
+  const el = $("#consentState");
+  if (el) el.textContent = c.ok ? `동의함 (${new Date(c.at).toLocaleDateString("ko-KR")})` : "동의하지 않음 (게임을 시작할 수 없음)";
+  const b = $("#setConsent");
+  if (b) b.textContent = c.ok ? "철회" : "동의하기";
+  return c.ok;
+}
+$("#setConsent").addEventListener("click", async () => {
+  const c = await api.consent.get();
+  if (c.ok) {
+    if (!confirm("정보 수집 동의를 철회하시겠습니까?\n철회하면 다시 동의할 때까지 게임을 시작할 수 없습니다.")) return;
+    await api.consent.set(false);
+    refreshConsentState();
+    toast("동의를 철회했습니다.", "ok");
+  } else {
+    $("#settingsModal").hidden = true;
+    askConsent();
+  }
+});
+// 켤 때 아직 동의 안 했으면 바로 물어봄
+refreshConsentState().then((ok) => { if (!ok) setTimeout(() => askConsent(), 800); });

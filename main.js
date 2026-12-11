@@ -337,6 +337,17 @@ ipcMain.handle("tools:clear-rp-cache", async () => {
   log("[기능] 서버 리소스팩 캐시(downloads) 삭제");
   return { ok: true };
 });
+// ─── 정보 수집 동의 (너굴마을 안내: 이용자 수 확인을 위해 게임 실행 정보 수집) ──────
+// 동의해야 PLAY 가 됨. 안내 문구가 바뀌면 CONSENT_VERSION 을 올려서 다시 묻기.
+const CONSENT_VERSION = 1;
+const consentOk = () => (store.get("consent")?.version || 0) >= CONSENT_VERSION;
+ipcMain.handle("consent:get", () => ({ ok: consentOk(), at: store.get("consent")?.at || 0 }));
+ipcMain.handle("consent:set", (_e, agree) => {
+  if (agree) store.set("consent", { version: CONSENT_VERSION, at: Date.now() });
+  else store.delete("consent");
+  log(`[동의] 정보 수집 ${agree ? "동의" : "동의 철회"}`);
+  return { ok: consentOk() };
+});
 ipcMain.handle("settings:get", () => getSettings());
 ipcMain.handle("settings:set", (_e, partial) => {
   const s = { ...getSettings(), ...(partial || {}) };
@@ -933,6 +944,7 @@ ipcMain.handle("launch:status", () => ({ running: !!gameProcess, launching }));
 
 ipcMain.handle("launch:start", async () => {
   if (gameProcess || launching) return { ok: false, error: "이미 실행 중입니다." };
+  if (!consentOk()) return { ok: false, needConsent: true };
   if (!cachedAuth) return { ok: false, needLogin: true };
   launching = true;
   try {
