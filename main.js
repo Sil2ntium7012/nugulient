@@ -3804,3 +3804,685 @@ async function writeModLaunchFile(pendingServer) {
     log("[내장 모드] 실행 토큰 기록 실패: " + (err?.message || err));
   }
 }
+
+
+// ─── 일 평균 사용자 집계(익명) ───────────────────────────────────────
+// 사용자: "너굴클 + 노바클 합쳐서 총 몇 명 쓰는지, 일평균만 알면 돼". 하루에 한 번 무작위 설치 번호와 런처 종류만 보낸다
+// (계정, 마인크래프트 이름, 컴퓨터 정보는 안 보냄). 실패해도 아무 일 없음. 사이트 쪽: /api/app/ping (Nova-Site 폴더 STATS 안내 참고).
+function __dailyPing(launcher) {
+  try {
+    const _fs = require("fs"), _path = require("path"), _crypto = require("crypto");
+    const dir = app.getPath("userData");
+    const idFile = _path.join(dir, "install-id.txt");
+    const stampFile = _path.join(dir, "daily-ping.txt");
+    let id = "";
+    try { id = _fs.readFileSync(idFile, "utf-8").trim(); } catch (_) {}
+    if (!/^[0-9a-f-]{36}$/.test(id)) {
+      id = _crypto.randomUUID();
+      try { _fs.writeFileSync(idFile, id); } catch (_) {}
+    }
+    const day = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);   // 한국 날짜
+    let last = "";
+    try { last = _fs.readFileSync(stampFile, "utf-8").trim(); } catch (_) {}
+    if (last === day) return;
+    if (!consentOk()) return; // 정보 수집에 동의한 사람만
+    fetch("https://api.novaclient.kr/api/app/ping", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ l: launcher, id, v: app.getVersion(), d: day }),
+      signal: AbortSignal.timeout(10000),
+    }).then((r) => { if (r.ok) { try { _fs.writeFileSync(stampFile, day); } catch (_) {} } }).catch(() => {});
+  } catch (_) {}
+}
+app.whenReady().then(() => {
+  setTimeout(() => __dailyPing("nugulient"), 30000);
+  setInterval(() => __dailyPing("nugulient"), 3 * 3600e3);   // 밤새 켜 둔 경우 날짜가 바뀌면 한 번 더
+});
+
+let recordWatch = null;      // { runRoot, pid, timer, proc, lastMtime }
+// 앱이 뜨고 20초 뒤에 조용히 받아 둠(첫 녹화 때 기다리지 않게). 이미 있으면 아무 일도 안 함.
+setTimeout(() => { ensureFfmpeg().catch(() => {}); }, 20000);
+
+function recordStateWrite(runRoot, state) {
+  try {
+    // ready는 항상 같이 적는다 - 모드가 "지금 눌러도 되나"를 이 값으로만 본다
+    const recBody = JSON.stringify({ ts: Date.now(), ready: !!ffmpegExePath(), ...state });
+    for (const p of modIoPaths(runRoot, "record-state.json")) {
+      try { fs.writeFileSync(p, recBody, "utf-8"); } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+// 게임 창 - 프로세스 id로 찾음(모드가 알려 줄 필요가 없음).
+// 49-314차(사용자: "녹화도 안돼"): 예전엔 창 제목(title=...)으로 찍었는데, 제목에 한글이 있으면(26.x "멀티플레이 (제3자 서버)")
+// PowerShell 출력이 CP949로 와서 글자가 깨지고 ffmpeg가 창을 못 찾았다(Error opening input: I/O error).
+// 이제 창 핸들(숫자라 깨질 일이 없음)로 찍는다(gdigrab hwnd=). 핸들을 못 얻으면 제목을 UTF-8로 받아 예전 방식.
+function windowInfoOfPid(pid) {
+  return new Promise((resolve) => {
+    try {
+      const ps = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $p = Get-Process -Id " + Number(pid) +
+        " -ErrorAction SilentlyContinue; if ($p) { [string]$p.MainWindowHandle; $p.MainWindowTitle }"], { windowsHide: true });
+      let out = "";
+      ps.stdout.on("data", (d) => { out += d.toString("utf-8"); });
+      ps.on("close", () => {
+        const lines = out.split(/\r?\n/);
+        const hwnd = Number((lines[0] || "").trim()) || 0;
+        resolve({ hwnd, title: (lines[1] || "").trim() });
+      });
+      ps.on("error", () => resolve({ hwnd: 0, title: "" }));
+    } catch (_) {
+      resolve({ hwnd: 0, title: "" });
+    }
+  });
+}
+
+async function recordStart(req) {
+  const w = recordWatch;
+  // 49-314차: 시작 준비(ffmpeg 확인, 창 찾기) 중에 요청이 또 오면 ffmpeg가 여러 개 떴다 - 준비 중엔 무시
+  if (!w || w.proc || w.starting) return;
+  w.starting = true;
+  try {
+    await recordStartInner(w, req);
+  } finally {
+    w.starting = false;
+  }
+}
+
+async function recordStartInner(w, req) {
+  const ffmpeg = ffmpegExePath() || (await ensureFfmpeg());
+  if (!ffmpeg) {
+    recordStateWrite(w.runRoot, { recording: false, error: "런처가 ffmpeg를 아직 못 받았습니다" });
+    return;
+  }
+  const win = w.pid ? await windowInfoOfPid(w.pid) : { hwnd: 0, title: "" };
+  const title = win.title;
+  const height = Math.max(360, Math.min(2160, Number(req.height) || 1080));
+  const fps = Math.max(24, Math.min(120, Number(req.fps) || 60));
+  // 49-207차: 새 모드(.luna-record.json로 요청)와 옛 모드(nova-clips)는 보는 폴더가 다르다.
+  // 49-212차(사용자: "밖으로 내보내는 파일 이름에 루나/노바 다 빼"): 새 모드는 clips 폴더에 clip_<시각>.mp4
+  const outDir = path.join(w.runRoot, w.luna ? "clips" : "nova-clips");
+  try { fs.mkdirSync(outDir, { recursive: true }); } catch (_) {}
+  // 49-314차: hwnd= 를 모르는 옛 ffmpeg면 곧바로 꺼진다 - 그땐 제목, 그다음 화면 전체로 다시(req.fallback 0 → 1 → 2)
+  const step = Number(req.fallback) || 0;
+  const input = step === 0 && win.hwnd ? `hwnd=0x${win.hwnd.toString(16)}` : step <= 1 && title ? `title=${title}` : "desktop";
+  const args = [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "gdigrab", "-framerate", String(fps), "-draw_mouse", "0", "-i", input,
+    // 창이 목표보다 작으면 키우지 않음(min). 짝수 크기여야 yuv420p가 됨(-2)
+    "-vf", `scale=-2:min(ih\\,${height})`,
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-g", String(fps * 2),
+    // 12시간마다 새 파일(사용자 요청). 이름은 시작 시각
+    "-f", "segment", "-segment_time", "43200", "-reset_timestamps", "1", "-strftime", "1",
+    path.join(outDir, (w.luna ? "clip" : "nova") + "_%Y-%m-%d_%H-%M-%S.mp4"),
+  ];
+  let proc;
+  try {
+    proc = spawn(ffmpeg, args, { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  } catch (err) {
+    recordStateWrite(w.runRoot, { recording: false, error: "ffmpeg 실행 실패" });
+    log("[녹화] 실행 실패: " + (err?.message || err));
+    return;
+  }
+  w.proc = proc;
+  let errText = "";
+  proc.stderr.on("data", (d) => { errText += String(d); if (errText.length > 4000) errText = errText.slice(-4000); });
+  const startedAt = Date.now();
+  proc.on("close", (code) => {
+    if (recordWatch && recordWatch.proc === proc) recordWatch.proc = null;
+    const bad = code !== 0 && code !== null && errText.trim();
+    if (bad) log("[녹화] ffmpeg 종료 코드 " + code + ": " + errText.trim().split("\n").slice(-3).join(" | "));
+    // 49-314차: 켜자마자(3초 안) 실패했고 다른 방법이 남았으면 그걸로 다시
+    if (bad && input !== "desktop" && Date.now() - startedAt < 3000 && recordWatch === w && !w.proc) {
+      const next = input.startsWith("hwnd=") ? 1 : 2;
+      log("[녹화] 다른 방법으로 다시: " + (next === 1 ? "창 제목" : "화면 전체"));
+      recordStart({ ...req, fallback: next }).catch(() => {});
+      return;
+    }
+    // 49-322차(사용자: "끝냈을 때 저장했다는 메시지좀"): 방금 만든 영상 파일 이름을 모드에게 알려 준다(가장 최근 mp4, 시작 이후 것)
+    let saved = null;
+    if (!bad) {
+      try {
+        let best = null;
+        for (const f of fs.readdirSync(outDir)) {
+          if (!/\.mp4$/i.test(f)) continue;
+          const st = fs.statSync(path.join(outDir, f));
+          if (st.mtimeMs >= startedAt - 2000 && (!best || st.mtimeMs > best.t)) best = { f, t: st.mtimeMs, size: st.size };
+        }
+        if (best && best.size > 0) saved = best.f;
+      } catch (_) {}
+      if (saved) log("[녹화] 저장: " + path.join(outDir, saved));
+    }
+    if (w.runRoot) recordStateWrite(w.runRoot, { recording: false, error: bad ? "녹화가 끊겼습니다(런처 로그 참고)" : null, dir: outDir, saved, savedAt: saved ? Date.now() : 0 });
+  });
+  recordStateWrite(w.runRoot, { recording: true, since: Date.now(), dir: outDir, error: null, input: win.hwnd || title ? "window" : "desktop" });
+  log("[녹화] 시작: " + input + " → " + outDir + " (" + height + "p " + fps + "fps)");
+}
+
+function recordStop() {
+  const w = recordWatch;
+  if (!w || !w.proc) return;
+  try {
+    w.proc.stdin.write("q\n");   // 정상 종료 - 파일 끝(moov)을 제대로 닫음
+  } catch (_) {
+    try { w.proc.kill(); } catch (_) {}
+  }
+  setTimeout(() => { try { if (w.proc) w.proc.kill(); } catch (_) {} }, 5000);
+}
+
+function startRecordWatcher(runRoot, pid) {
+  stopRecordWatcher();
+  if (process.platform !== "win32" || !runRoot) return;
+  let reqPath = modIoReadPath(runRoot, "record.json");
+  modIoUnlinkAll(runRoot, "record.json");
+  recordStateWrite(runRoot, { recording: false, error: null, ready: !!ffmpegExePath() });
+  recordWatch = { runRoot, pid: pid || null, proc: null, lastMtime: 0, timer: null };
+  const w = recordWatch;
+  w.timer = setInterval(async () => {
+    let st;
+    try { st = fs.statSync((reqPath = modIoReadPath(runRoot, "record.json"))); } catch (_) { return; }
+    if (st.mtimeMs === w.lastMtime) return;
+    w.lastMtime = st.mtimeMs;
+    let req;
+    try { req = JSON.parse(fs.readFileSync(reqPath, "utf-8")); } catch (_) { return; }
+    w.luna = path.basename(reqPath).startsWith(".luna-");   // 49-207차: 어느 모드가 요청했는지(녹화 폴더 결정)
+    if (req.action === "start") await recordStart(req);
+    else if (req.action === "stop") recordStop();
+  }, 500);
+  // 미리 받아 둠 - 처음 누르는 순간 30MB를 기다리지 않게
+  ensureFfmpeg().catch(() => {});
+}
+
+function stopRecordWatcher() {
+  const w = recordWatch;
+  if (!w) return;
+  if (w.timer) clearInterval(w.timer);
+  recordStop();
+  modIoUnlinkAll(w.runRoot, "record.json");
+  modIoUnlinkAll(w.runRoot, "record-state.json");
+  recordWatch = null;
+}
+
+// ─── 내 클라이언트 모드(Luna's Light) · Fabric API 자동 주입 ───────
+// 노바 클라이언트와 같은 방식: 실행할 때마다 mods 폴더에 넣고, 서명한 실행 토큰을 같이 써서
+// 모드가 "정식 런처로 켰다"는 걸 알게 함(토큰이 없으면 모드가 기능을 스스로 끔).
+// ⚠️ 비밀값은 Luna's Light(Nova-Mod) 쪽 값과 같아야 함.
+const LAUNCH_SECRET = "677ba6308331ba9b0fb83bfdb6e3a52f81e890f38343001aa9ced084e04c751e";
+const BUILTIN_PREFIX = "builtin-mod-";
+const MODCHECKER_NAME = "builtin-ngmodchecker.jar";
+const FABRIC_API_ID = "P7dR8mSH";
+const SETUP_PREFS = path.join(ROOT, "first-setup.json");
+
+// 개발자용: %APPDATA%\Nugulient\novamod 에 jar 가 있으면 그걸 먼저 씀(모드 새로 빌드 → 바로 확인)
+function builtinModSource() {
+  const dirs = [path.join(ROOT, "novamod"), app.isPackaged ? path.join(process.resourcesPath, "novamod") : path.join(__dirname, "novamod")];
+  for (const d of dirs) {
+    try {
+      const f = fs.readdirSync(d).find((n) => n.startsWith(BUILTIN_PREFIX) && n.includes(`+mc${SERVER.mcVersion}.jar`));
+      if (f) return path.join(d, f);
+    } catch (_) {}
+  }
+  return null;
+}
+
+// Luna's Light 실시간 업데이트: Nova-Mod publish.cmd 가 올리는 GitHub 릴리스 "latest" 를 실행할 때마다 확인
+// (Nova Client 와 같은 곳). 바뀌었으면 %APPDATA%\Nugulient\novamod 에 받아 두고, builtinModSource() 가 그걸 먼저 씀.
+const NOVA_MOD_RELEASE_URL = "https://api.github.com/repos/Sil2ntium7012/nova-mod/releases/tags/latest";
+
+// 미리 받아 두기: 런처가 켜져 있는 동안(게임 중에도) 10분마다 확인해서 %APPDATA%\Nugulient\novamod 에 받아 둠.
+// 게임이 쓰는 mods 폴더는 건드리지 않으므로 게임 중에도 안전하고, 다음 PLAY(재접) 때는 복사만 하면 됨.
+let builtinModBusy = null;
+function updateBuiltinModFromRelease(background) {
+  if (!builtinModBusy) builtinModBusy = updateBuiltinModOnce(background).finally(() => { builtinModBusy = null; });
+  return builtinModBusy; // 이미 받는 중이면 그걸 기다림 (PLAY 가 눌려도 두 번 받지 않음)
+}
+function startBuiltinModSchedule() {
+  updateBuiltinModFromRelease(true);
+  setInterval(() => updateBuiltinModFromRelease(true), 10 * 60 * 1000);
+}
+async function updateBuiltinModOnce(background) {
+  const meta = store.get("novaModRelease") || {};
+  try {
+    const headers = { "User-Agent": USER_AGENT, Accept: "application/vnd.github+json" };
+    if (meta.etag) headers["If-None-Match"] = meta.etag;
+    const res = await fetch(NOVA_MOD_RELEASE_URL, { headers, timeout: 8000 });
+    if (res.status === 304) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rel = await res.json();
+    const v = SERVER.mcVersion;
+    const asset = (rel.assets || []).find((a) => a.name.startsWith(`${BUILTIN_PREFIX}${v}-`) && (a.name.endsWith(`.mc${v}.jar`) || a.name.endsWith(`+mc${v}.jar`)));
+    if (!asset) { log(`[내장 모드] 릴리스에 ${v} 용 jar 가 없음`); return; }
+    const key = `rel:${asset.id}:${asset.updated_at}:${asset.size}`;
+    const name = asset.name.replace(new RegExp(`\\.mc${v.replace(/\./g, "\\.")}\\.jar$`), `+mc${v}.jar`); // GitHub 이 "+" 를 "." 로 바꿈
+    const dir = path.join(ROOT, "novamod");
+    const dest = path.join(dir, name);
+    if (meta.key === key && fs.existsSync(dest)) { store.set("novaModRelease", { ...meta, etag: res.headers.get("etag") || meta.etag }); return; }
+    if (!background) progress("fabric", 78, "너굴라이언트 모드 업데이트 받는 중");
+    const dl = await fetch(asset.browser_download_url, { headers: { "User-Agent": USER_AGENT }, timeout: 60000 });
+    if (!dl.ok) throw new Error(`받기 HTTP ${dl.status}`);
+    const buf = await dl.buffer();
+    if (buf.length !== asset.size) throw new Error(`크기가 다릅니다 (${buf.length} / ${asset.size})`);
+    const digest = String(asset.digest || "");
+    if (digest.startsWith("sha256:") && require("crypto").createHash("sha256").update(buf).digest("hex") !== digest.slice(7)) throw new Error("해시가 다릅니다");
+    if (!new AdmZip(buf).getEntry("fabric.mod.json")) throw new Error("모드 jar 가 아닙니다");
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(dest + ".part", buf);
+    for (const f of fs.readdirSync(dir)) if (f.startsWith(BUILTIN_PREFIX) && f.endsWith(`+mc${v}.jar`) && f !== name) await fsp.rm(path.join(dir, f), { force: true });
+    await fsp.rename(dest + ".part", dest);
+    store.set("novaModRelease", { key, etag: res.headers.get("etag") || null, at: Date.now() });
+    log(`[내장 모드] 새 버전 받음: ${name} (${asset.updated_at})`);
+    if (background) {
+      send("toast", { msg: gameProcess ? "새 모드를 미리 받아 두었습니다. 게임을 껐다가 다시 PLAY 하면 적용됩니다." : "새 모드를 받아 두었습니다. 다음 PLAY 부터 적용됩니다.", kind: "ok" });
+    }
+  } catch (err) {
+    log("[내장 모드] 업데이트 확인 실패(있던 jar 사용): " + (err?.message || err));
+  }
+}
+
+// 너굴마을 모드체커는 서버에서 없어진 모드. 남아 있으면 NG-SkillKeydown 이 "대기"해서 직접 지정 스킬 키가 막히므로
+// 예전 버전이 넣어 둔 파일을 지움 (사람이 직접 넣은 ng-modchecker-*.jar 도 같이)
+async function removeModChecker() {
+  for (const f of await modFiles()) {
+    if (plain(f) === MODCHECKER_NAME || /^ng-modchecker.*\.jar$/i.test(plain(f))) {
+      await fsp.rm(path.join(DIRS.mod, f), { force: true });
+      log("[모드체커] 없어진 모드라 지움: " + f);
+    }
+  }
+  store.delete("modcheckerMeta");
+}
+
+// ─── 모드 버전 맞추기 (올리기 · 낮추기) ───────────────────────────────────────
+// 모드끼리 버전이 안 맞을 때(A 가 B 의 새 버전을 요구 / A 가 지금 B 버전과 충돌) Modrinth 에서
+//   ① B 를 맞는 버전으로 바꾸기(올리기 · 낮추기) → 안 되면 ② A 를 맞는 버전으로 바꾸기(대개 낮추기)
+// 후보 jar 를 실제로 받아서 fabric.mod.json 으로 확인한 뒤에만 바꿈. 사람이 직접 고른 버전(pin)은 건드리지 않음.
+const MOD_TMP = path.join(ROOT, "mod-candidates");
+async function sha1File(file) {
+  return crypto.createHash("sha1").update(await fsp.readFile(file)).digest("hex");
+}
+// 깔린 jar → Modrinth 프로젝트 id (설치 기록에 없으면 파일 해시로 찾음)
+async function projectOfFile(fileName) {
+  const base = plain(fileName);
+  const meta = installedMeta()[base];
+  if (meta?.projectId) return { projectId: meta.projectId, versionId: meta.versionId || null };
+  try {
+    const v = await mr(`/version_file/${await sha1File(path.join(DIRS.mod, fileName))}?algorithm=sha1`);
+    if (v?.project_id) {
+      const p = await mr(`/project/${v.project_id}`).catch(() => ({}));
+      setInstalledMeta(base, { ...(meta || {}), projectId: v.project_id, versionId: v.id, slug: p.slug || null, title: meta?.title || p.title || base, icon: meta?.icon || p.icon_url || null, kind: "mod" });
+      return { projectId: v.project_id, versionId: v.id };
+    }
+  } catch (_) {}
+  return null;
+}
+async function modVersionsOf(projectId) {
+  const q = new URLSearchParams({ game_versions: JSON.stringify([SERVER.mcVersion]), loaders: JSON.stringify(["fabric"]) });
+  const list = await mr(`/project/${encodeURIComponent(projectId)}/version?${q}`);
+  return list.sort((a, b) => new Date(b.date_published) - new Date(a.date_published));
+}
+// 후보 버전 jar 를 받아서 정보 읽기 (받은 건 잠깐 모아 둠)
+async function fetchCandidate(version) {
+  const file = version.files.find((f) => f.primary) || version.files[0];
+  if (!file) return null;
+  const dest = path.join(MOD_TMP, version.id + "-" + safeName(file.filename));
+  if (!fs.existsSync(dest)) await download(file.url, dest);
+  const info = MODCOMPAT.readMod(dest);
+  return info ? { path: dest, fileName: safeName(file.filename), info, version } : null;
+}
+// 깔린 oldFile 을 후보로 바꿔 넣음 (예전 파일은 지움)
+async function swapModFile(oldFile, cand, projectId, why) {
+  const oldBase = plain(oldFile);
+  const meta = installedMeta()[oldBase] || {};
+  await fsp.copyFile(cand.path, path.join(DIRS.mod, cand.fileName));
+  if (cand.fileName !== oldFile) await fsp.rm(path.join(DIRS.mod, oldFile), { force: true });
+  if (cand.fileName !== oldBase) setInstalledMeta(oldBase, null);
+  setInstalledMeta(cand.fileName, { ...meta, projectId, versionId: cand.version.id, title: meta.title || cand.info.name, kind: "mod" });
+  log(`[버전 맞추기] ${cand.info.name}: ${oldFile} → ${cand.fileName} (${why})`);
+}
+async function currentModSet() {
+  const files = (await modFiles()).filter((f) => !/\.disabled$/i.test(f));
+  return files.map((f) => ({ file: f, info: MODCOMPAT.readMod(path.join(DIRS.mod, f)) }));
+}
+// set 에서 file 을 cand 로 바꿨을 때, 그 모드 · 상대 모드에 걸린 문제가 다 풀리고 새 문제도 없는지
+function candidateOk(mods, file, cand, watch) {
+  const next = mods.map((m) => (m.file === file ? { file: "cand:" + cand.fileName, info: cand.info } : m));
+  const touched = new Set([...watch.map((w) => (w === file ? "cand:" + cand.fileName : w))]);
+  touched.add("cand:" + cand.fileName);
+  const vp = MODCOMPAT.findVersionProblems(next).filter((p) => touched.has(p.file) || touched.has(p.otherFile));
+  const inc = MODCOMPAT.findIncompatible(next, SERVER.mcVersion).filter((b) => b.file === "cand:" + cand.fileName);
+  return !vp.length && !inc.length;
+}
+// file 의 프로젝트에서, 바꿨을 때 문제가 풀리는 버전 찾기 (최신부터, 받는 건 최대 6개)
+async function findFixingVersion(mods, file, watch) {
+  const pr = await projectOfFile(file);
+  if (!pr) return null;
+  if ((store.get("pinnedVersions") || {})[pr.projectId]) return null; // 사람이 고른 버전은 그대로
+  const versions = (await modVersionsOf(pr.projectId)).filter((v) => v.id !== pr.versionId);
+  let tried = 0;
+  for (const v of versions) {
+    if (tried >= 6) break;
+    tried++;
+    try {
+      const cand = await fetchCandidate(v);
+      if (cand && candidateOk(mods, file, cand, watch)) return { cand, projectId: pr.projectId };
+    } catch (err) {
+      log(`[버전 맞추기] 후보 확인 실패 ${v.version_number}: ` + (err?.message || err));
+    }
+  }
+  return null;
+}
+async function resolveVersionProblems() {
+  const changed = [];
+  const unresolved = [];
+  const done = new Set();
+  for (let round = 0; round < 4; round++) {
+    const mods = await currentModSet();
+    const probs = MODCOMPAT.findVersionProblems(mods).filter((p) => !done.has(p.file + "|" + p.otherFile));
+    if (!probs.length) break;
+    const p = probs[0];
+    done.add(p.file + "|" + p.otherFile);
+    const watch = [p.file, p.otherFile];
+    progress("fabric", 82, `모드 버전 맞추는 중: ${p.otherName} · ${p.name}`);
+    // ① 상대(B) 바꾸기 → ② 요구하는 쪽(A) 바꾸기
+    let fix = await findFixingVersion(mods, p.otherFile, watch).catch(() => null);
+    let target = p.otherFile;
+    if (!fix) { fix = await findFixingVersion(mods, p.file, watch).catch(() => null); target = p.file; }
+    if (!fix) { unresolved.push(p); continue; }
+    const before = mods.find((m) => m.file === target)?.info?.version || "";
+    await swapModFile(target, fix.cand, fix.projectId, p.kind === "old" ? `${p.name} 가 ${p.dep} ${[].concat(p.pred).join(" ")} 필요` : `${p.name} 와 충돌`);
+    changed.push(`${fix.cand.info.name} ${before} → ${fix.cand.info.version}`);
+  }
+  await fsp.rm(MOD_TMP, { recursive: true, force: true }).catch(() => {});
+  return { changed, unresolved };
+}
+
+// 설치됨 탭: 모드 버전 목록 · 바꾸기
+ipcMain.handle("modver:list", async (_e, fileName) => {
+  try {
+    const pr = await projectOfFile(safeName(fileName));
+    if (!pr) return { ok: false, error: "Modrinth 에서 이 모드를 찾지 못했습니다. (직접 넣은 파일은 버전을 바꿀 수 없습니다)" };
+    const versions = await modVersionsOf(pr.projectId);
+    const pinned = (store.get("pinnedVersions") || {})[pr.projectId] || null;
+    return {
+      ok: true,
+      projectId: pr.projectId,
+      current: pr.versionId,
+      pinned,
+      versions: versions.slice(0, 40).map((v) => ({ id: v.id, number: v.version_number, type: v.version_type, date: v.date_published })),
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+ipcMain.handle("modver:set", async (_e, fileName, versionId, pin = true) => {
+  if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 바꿔 주십시오." };
+  try {
+    const name = safeName(fileName);
+    const pr = await projectOfFile(name);
+    if (!pr) return { ok: false, error: "Modrinth 에서 이 모드를 찾지 못했습니다." };
+    const v = await mr(`/version/${encodeURIComponent(versionId)}`);
+    if (v.project_id !== pr.projectId) return { ok: false, error: "다른 모드의 버전입니다." };
+    const cand = await fetchCandidate(v);
+    if (!cand) return { ok: false, error: "파일을 받지 못했습니다." };
+    const wasOff = /\.disabled$/i.test(name);
+    await swapModFile(name, cand, pr.projectId, "직접 고름");
+    if (wasOff) await fsp.rename(path.join(DIRS.mod, cand.fileName), path.join(DIRS.mod, cand.fileName + ".disabled")).catch(() => {});
+    const pins = store.get("pinnedVersions") || {};
+    if (pin) pins[pr.projectId] = versionId; else delete pins[pr.projectId];
+    store.set("pinnedVersions", pins);
+    await fsp.rm(MOD_TMP, { recursive: true, force: true }).catch(() => {});
+    // 바꾼 뒤 다른 모드와 안 맞으면 알려 줌
+    const probs = MODCOMPAT.findVersionProblems(await currentModSet()).filter((p) => p.file === cand.fileName || p.otherFile === cand.fileName);
+    const warn = probs.length ? `이 버전은 ${probs.map((p) => (p.file === cand.fileName ? p.otherName : p.name)).slice(0, 3).join(", ")} 와(과) 맞지 않을 수 있습니다.` : null;
+    return { ok: true, version: cand.info.version, warn };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+ipcMain.handle("modver:unpin", async (_e, fileName) => {
+  const pr = await projectOfFile(safeName(fileName)).catch(() => null);
+  if (pr) { const pins = store.get("pinnedVersions") || {}; delete pins[pr.projectId]; store.set("pinnedVersions", pins); }
+  return { ok: true };
+});
+// 오류 해결: 버전 맞추기 + 켜질 수 없는 모드 끄기 (게임이 "호환되지 않는 모드"로 꺼졌을 때 알림 버튼)
+ipcMain.handle("compat:fix", async () => {
+  if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 해 주십시오." };
+  try {
+    const r = await resolveVersionProblems();
+    const off = [];
+    for (const p of r.unresolved) {
+      if (!fs.existsSync(path.join(DIRS.mod, p.file))) continue;
+      await fsp.rename(path.join(DIRS.mod, p.file), path.join(DIRS.mod, p.file + ".disabled")).catch(() => {});
+      off.push(p.name);
+    }
+    send("neogul:updated", {});
+    return { ok: true, changed: r.changed, disabled: off };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+// PLAY 직전: 켜질 수 없는 모드(다른 마크 버전용 · 필요한 모드가 없는 것)를 꺼 둠(.disabled).
+// 그대로 두면 Fabric 이 "호환되지 않는 모드가 있습니다" 창만 띄우고 게임이 안 켜짐. 지우지는 않음.
+// 우리가 끈 걸 사람이 설치됨 탭에서 다시 켰으면 그 뜻을 따름(다시 끄지 않음).
+async function disableIncompatibleMods() {
+  try {
+    // 모드끼리 버전이 안 맞으면 먼저 맞는 버전으로 바꿔 봄(올리기 · 낮추기). 안 되면 아래에서 끔.
+    try {
+      const r = await resolveVersionProblems();
+      if (r.changed.length) send("toast", { msg: `모드 버전을 맞췄습니다: ${r.changed.slice(0, 3).join(", ")}${r.changed.length > 3 ? " 외" : ""}`, kind: "ok" });
+      const memo0 = store.get("compatDisabled") || {};
+      const off = [];
+      for (const p of r.unresolved) {
+        if (p.file.startsWith(BUILTIN_PREFIX) || memo0[p.file] || !fs.existsSync(path.join(DIRS.mod, p.file))) continue;
+        await fsp.rename(path.join(DIRS.mod, p.file), path.join(DIRS.mod, p.file + ".disabled")).catch(() => {});
+        memo0[p.file] = `${p.otherName} ${p.otherVersion} 와 버전이 맞지 않음`;
+        off.push(p.name);
+        log(`[호환 검사] 끔: ${p.file} - ${memo0[p.file]}`);
+      }
+      if (off.length) { store.set("compatDisabled", memo0); send("toast", { msg: `버전이 맞는 파일이 없어 ${off.join(", ")} 를 꺼 두었습니다. 설치됨 탭에서 버전을 바꿀 수 있습니다.`, kind: "err" }); }
+    } catch (err) {
+      log("[버전 맞추기] 실패(그대로 진행): " + (err?.message || err));
+    }
+    const files = (await modFiles()).filter((f) => !/\.disabled$/i.test(f));
+    const mods = files.map((f) => ({ file: f, info: MODCOMPAT.readMod(path.join(DIRS.mod, f)) }));
+    const memo = store.get("compatDisabled") || {};
+    const bad = MODCOMPAT.findIncompatible(mods, SERVER.mcVersion).filter((b) => !b.file.startsWith(BUILTIN_PREFIX) && !memo[b.file]);
+    if (!bad.length) return;
+    for (const b of bad) {
+      await fsp.rename(path.join(DIRS.mod, b.file), path.join(DIRS.mod, b.file + ".disabled")).catch(() => {});
+      memo[b.file] = b.reason;
+      log(`[호환 검사] 끔: ${b.file} - ${b.reason}`);
+    }
+    store.set("compatDisabled", memo);
+    const names = bad.slice(0, 3).map((b) => b.name).join(", ") + (bad.length > 3 ? ` 외 ${bad.length - 3}개` : "");
+    send("toast", { msg: `26.1.2 에서 켜질 수 없는 모드 ${bad.length}개를 꺼 두었습니다: ${names}`, kind: "err" });
+    send("neogul:updated", {});
+  } catch (err) {
+    log("[호환 검사] 실패(그대로 진행): " + (err?.message || err));
+  }
+}
+
+// 돌려주는 값: 모드 처음 설정을 이미 했는지 (안 했으면 바로 접속하지 않음)
+async function prepareBuiltinMods() {
+  progress("fabric", 80, "너굴라이언트 모드 준비 중");
+  // 꺼둔(.disabled) 것도 포함해서 우리 모드 옛 파일 정리
+  await updateBuiltinModFromRelease();
+  const files = await modFiles();
+  const src = builtinModSource();
+  if (src) {
+    const name = path.basename(src);
+    for (const f of files) if (plain(f).startsWith(BUILTIN_PREFIX) && f !== name) await fsp.rm(path.join(DIRS.mod, f), { force: true });
+    await fsp.copyFile(src, path.join(DIRS.mod, name));
+    setInstalledMeta(name, { title: "너굴라이언트 모드 (자동)", neogul: "client" });
+  } else {
+    log("[내장 모드] " + SERVER.mcVersion + " 용 jar 가 없어서 건너뜀");
+  }
+  await removeModChecker();
+  // Luna's Light 는 Fabric API 가 있어야 켜짐
+  if (!files.some((f) => /^fabric-api-.*\.jar$/i.test(f)) && !installedProjectKeys().has(FABRIC_API_ID)) {
+    try { await installProject(FABRIC_API_ID, "mod"); } catch (err) { log("[Fabric API] 설치 실패: " + (err?.message || err)); }
+  }
+  await disableIncompatibleMods();
+  // 모드 "처음 설정" 화면 때문에 첫 접속이 미뤄지지 않게, 기본값으로 이미 한 것처럼 채워 둠
+  // (값은 망고가 노바클에서 처음 설정한 그대로. 게임 안에서 바꾸면 모드가 이 파일을 고침)
+  if (!fs.existsSync(SETUP_PREFS)) {
+    try {
+      fs.writeFileSync(SETUP_PREFS, JSON.stringify({ font: 0, guiScale: 2, tileView: 0, hudShape: 0, mouse: 0.25, window: 2, ts: Date.now() }));
+    } catch (err) {
+      log("[처음 설정] 기본값 기록 실패: " + (err?.message || err));
+    }
+  }
+}
+
+// ─── 본인 원래 마크 설정 가져오기 (처음 한 번만) ─────────────────────────────────
+// 공식 런처의 %APPDATA%\.minecraft\options.txt (조작 키 · 마우스 · 그래픽 · 언어 · 소리 …)를
+// 너굴라이언트 게임 폴더로 한 번만 복사함. 여기서 게임을 한 번이라도 켰으면(= version 줄이 있으면) 안 함.
+// 리소스팩 목록은 그쪽 폴더의 팩이라 빼고, 너굴라이언트에서 켠 팩 설정은 그대로 둠.
+async function importOwnMinecraftOptions() {
+  if (store.get("mcOptionsImported")) return;
+  try {
+    const mine = readOptions().filter((l) => l.trim() !== "");
+    if (getOption(mine, "version") !== null) {
+      store.set("mcOptionsImported", "skipped-already-played");
+      return;
+    }
+    const src = path.join(app.getPath("appData"), ".minecraft", "options.txt");
+    if (!fs.existsSync(src)) {
+      store.set("mcOptionsImported", "none");
+      return;
+    }
+    const SKIP = new Set(["resourcePacks", "incompatibleResourcePacks"]);
+    const theirs = fs.readFileSync(src, "utf-8").split(/\r?\n/).filter((l) => l.includes(":") && !SKIP.has(l.slice(0, l.indexOf(":"))));
+    const theirKeys = new Set(theirs.map((l) => l.slice(0, l.indexOf(":"))));
+    const keepOurs = mine.filter((l) => !theirKeys.has(l.slice(0, l.indexOf(":"))));
+    await fsp.writeFile(OPTIONS, [...theirs, ...keepOurs].join("\n") + "\n", "utf-8");
+    store.set("mcOptionsImported", "copied");
+    log(`[기본 설정] 원래 마크 설정 ${theirs.length}줄을 가져옴`);
+  } catch (err) {
+    log("[기본 설정] 원래 마크 설정 가져오기 실패(기본값으로 진행): " + (err?.message || err));
+  }
+}
+
+// ─── 마크 기본 설정 (처음 한 번만) ─────────────────────────────────────────────
+// options.txt 에 그 항목이 "없을 때만" 넣음 → 게임 안에서 한 번 바꾸면 다시는 안 건드림
+// (원래 마크 설정을 가져왔으면 언어 · 소리는 이미 들어 있어서 그대로 따라감)
+//   lang                 : 한국어
+//   soundCategory_master : 전체 소리 50%
+//   onboardAccessibility : 첫 실행 "접근성 안내" 화면 끔 (이게 뜨면 바로 접속이 막힘)
+//   skipMultiplayerWarning / joinedFirstServer / tutorialStep : 첫 멀티 접속 경고 · 튜토리얼 끔
+const FIRST_RUN_OPTIONS = {
+  lang: "ko_kr",
+  soundCategory_master: "0.5",
+  joinedFirstServer: "true",
+  tutorialStep: "none",
+};
+// 바로 접속을 막는 한 번짜리 안내 화면 - 설정이 아니라서 항상 끔
+const ALWAYS_OPTIONS = {
+  onboardAccessibility: "false",
+  skipMultiplayerWarning: "true",
+};
+async function applyFirstRunOptions() {
+  try {
+    const lines = readOptions().filter((l) => l.trim() !== "");
+    let added = 0;
+    for (const [k, v] of Object.entries(FIRST_RUN_OPTIONS)) {
+      if (getOption(lines, k) === null) {
+        lines.push(`${k}:${v}`);
+        added++;
+      }
+    }
+    for (const [k, v] of Object.entries(ALWAYS_OPTIONS)) {
+      if (getOption(lines, k) !== v) {
+        setOption(lines, k, v);
+        added++;
+      }
+    }
+    if (added) {
+      await fsp.writeFile(OPTIONS, lines.join("\n") + "\n", "utf-8");
+      log(`[기본 설정] options.txt 에 없던 ${added}개 항목을 넣음`);
+    }
+  } catch (err) {
+    log("[기본 설정] 실패(실행은 계속함): " + (err?.message || err));
+  }
+}
+
+// 너굴마을 전용 인게임 테마 (나무 프레임 + 크림 패널 + 초록 포인트, 픽셀 느낌)
+// 모드가 cosmetics.theme.mode = "neogul" 과 palette 를 읽어서 게임 안 화면을 이 색으로 그림.
+// 런처 테마(보관함에서 장착한 것)는 따라가지 않음.
+const NEOGUL_INGAME_THEME = {
+  mode: "neogul",
+  name: "너굴마을",
+  pixel: true,
+  palette: {
+    frame: "#8a5a3b",       // 나무 프레임
+    frameDark: "#5e3a24",   // 프레임 테두리 · 그림자
+    frameLight: "#b07a52",  // 프레임 밝은 결
+    panel: "#efe5cf",       // 크림 패널
+    panelDark: "#e0d3b6",
+    slot: "#a7a08f",        // 칸
+    slotDark: "#8b8474",
+    accent: "#6fae4f",      // 초록 포인트
+    accentDark: "#4e8a35",
+    text: "#4a2e1f",        // 진한 갈색 글자
+    textLight: "#fff6e4",
+  },
+};
+
+// 새 모드(49-259차~)는 Ed25519 서명(sig2)만 믿음. 예전 HMAC sig 는 옛 모드용으로 같이 씀.
+// 개인 키는 저장소(공개)에 두지 않고, 빌드할 때 GitHub 비밀값 NOVA_SIG 로 nova-sig.json 을 만들어 넣음.
+// (형 PC 의 개발 폴더에는 nova-sig.json 을 따로 둠 - .gitignore 됨)
+let novaSignKeyCache;
+function novaSignKey() {
+  if (novaSignKeyCache !== undefined) return novaSignKeyCache;
+  novaSignKeyCache = null;
+  try {
+    const f = path.join(__dirname, "nova-sig.json");
+    if (!fs.existsSync(f)) {
+      log("[노바 모드] nova-sig.json 이 없어서 새 서명(sig2)을 못 붙임 - 모드 기능이 꺼질 수 있습니다");
+      return null;
+    }
+    const { parts } = JSON.parse(fs.readFileSync(f, "utf-8"));
+    const mask = crypto.createHash("sha256").update("NovaClient|launch|mask|49-259").digest();
+    const raw = Buffer.from(parts.join(""), "hex");
+    for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % mask.length];
+    novaSignKeyCache = crypto.createPrivateKey({ key: raw, format: "der", type: "pkcs8" });
+  } catch (err) {
+    log("[노바 모드] 서명 키 읽기 실패: " + (err?.message || err));
+  }
+  return novaSignKeyCache;
+}
+function novaSig2(kind, ts, body) {
+  const key = novaSignKey();
+  if (!key) return "";
+  try {
+    return crypto.sign(null, Buffer.from("NovaSig|v1|" + kind + "|" + ts + "|" + (body || ""), "utf-8"), key).toString("base64");
+  } catch (err) {
+    log("[노바 모드] 실행 서명(sig2) 실패: " + (err?.message || err));
+    return "";
+  }
+}
+
+async function writeModLaunchFile(pendingServer) {
+  try {
+    const ts = Date.now();
+    const sigFor = (prefix) => crypto.createHmac("sha256", LAUNCH_SECRET).update(prefix + ts).digest("hex");
+    const prof = profileFrom(cachedAuth);
+    const payload = {
+      launcherVersion: APP_VERSION,
+      launcher: "Nugulient",
+      logoUrl: IMAGES.logo,
+      activeUuid: prof.uuid || null,
+      accounts: prof.uuid ? [{ uuid: prof.uuid, name: prof.name, accessToken: cachedAuth?.access_token || cachedAuth?.accessToken || null }] : [],
+      // 너굴마을 전용 테마 고정 (accent 만 보는 옛 모드도 초록으로 보이게)
+      cosmetics: { accent: NEOGUL_INGAME_THEME.palette.accent, theme: NEOGUL_INGAME_THEME },
+      // 세션 새로고침 후 재접속: 켬 (startReloginWatcher 가 요청을 처리). 자동 재접속은 끔
+      features: { relogin: true, reconnect: false },
+      setupPrefsPath: SETUP_PREFS,
+      ...(pendingServer ? { pendingServer: `${SERVER.host}:${SERVER.port}`, pendingServerName: SERVER.name } : {}),
+    };
+    await fsp.writeFile(path.join(GAME_DIR, ".luna-launch.json"), JSON.stringify({ ts, sig: sigFor("LunaClient::"), sig2: novaSig2("launch", ts, ""), ...payload }), "utf-8");
+    await fsp.writeFile(path.join(GAME_DIR, ".nova-launch.json"), JSON.stringify({ ts, sig: sigFor("NovaClient::"), ...payload }), "utf-8");
+  } catch (err) {
+    log("[내장 모드] 실행 토큰 기록 실패: " + (err?.message || err));
+  }
+}
