@@ -214,7 +214,6 @@ const MANGO_PICKS = {
     { id: "50dA9Sha", title: "Fresh Animations", icon: "https://cdn.modrinth.com/data/50dA9Sha/3132c10e9e3c73fde9799720fd3da5561071708c_96.webp" },
     { id: "A32gwfe8", title: "Enchantment Outlines", icon: "https://cdn.modrinth.com/data/A32gwfe8/9f4bd3edfdb3df167c64757f66b828eba664a616_96.webp" },
     { id: "u4iPx1Dr", title: "Icon Fresh", icon: "https://cdn.modrinth.com/data/u4iPx1Dr/78fd3b6814105ce2f9e84049f3f9f11969e77729_96.webp" },
-    { id: "UinPYBF7", title: "Enhanced Audio (Sound Pack)", icon: "https://cdn.modrinth.com/data/UinPYBF7/abae34e620e78b564e29b495ee15dee97a226ce1_96.webp" },
     { id: "oL18adaQ", title: "New Glowing Ores", icon: "https://cdn.modrinth.com/data/oL18adaQ/2bb2608c4f8c4801cbbdd3c60673b3c2228c5027.png" },
   ],
   shader: [
