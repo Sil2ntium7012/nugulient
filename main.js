@@ -3613,15 +3613,46 @@ const DEP_ID_TO_MODRINTH = {
   "cardinal-components": "cardinal-components-api", resourcefullib: "resourceful-lib", resourcefulconfig: "resourceful-config",
   bookshelf: "bookshelf-lib", fzzy_config: "fzzy-config", "player-animator": "playeranimator", fabric: "fabric-api", "fabric-api-base": "fabric-api",
 };
-async function installMissingDep(depId) {
+// 없는 의존 모드 설치: ① 꺼 둔(.disabled) 같은 모드가 있으면 다시 켜기 ② Modrinth 에서 "요구하는 버전에 맞는" 파일 받기
+async function installMissingDep(depId, mods) {
+  // 요구 조건 모으기 (예: Reese's 는 sodium =0.9.4, Sodium Extra 는 0.9.4, Iris 는 0.9.x)
+  const preds = [];
+  for (const m of mods || []) {
+    if (!m.info) continue;
+    for (const src of [m.info, ...(m.info.nested || [])]) if (src.depends && src.depends[depId] != null) preds.push(src.depends[depId]);
+  }
+  const fits = (ver) => preds.every((p) => MODCOMPAT.matches(p, ver));
+  // ① 꺼 둔 파일
+  for (const f of await modFiles()) {
+    if (!/\.disabled$/i.test(f)) continue;
+    const info = MODCOMPAT.readMod(path.join(DIRS.mod, f));
+    if (!info || !info.provides.includes(depId) || !fits(info.version)) continue;
+    await fsp.rename(path.join(DIRS.mod, f), path.join(DIRS.mod, plain(f))).catch(() => {});
+    const memo = store.get("compatDisabled") || {};
+    delete memo[plain(f)];
+    store.set("compatDisabled", memo);
+    log(`[버전 맞추기] 꺼져 있던 ${info.name} ${info.version} 다시 켬 (다른 모드에 필요)`);
+    return `${info.name} (다시 켬)`;
+  }
+  // ② Modrinth: 요구 버전에 맞는 파일을 최신부터 확인
   const tries = [DEP_ID_TO_MODRINTH[depId], depId, depId.replace(/_/g, "-")].filter(Boolean);
   if (/^fabric-/.test(depId)) tries.unshift("fabric-api"); // fabric-xxx 모듈은 Fabric API 안에 있음
   for (const slug of [...new Set(tries)]) {
-    try {
-      const names = await installProject(slug, "mod");
-      log(`[버전 맞추기] 없는 모드 설치: ${depId} → ${names.join(", ")}`);
-      return names[0] || slug;
-    } catch (_) {}
+    let versions;
+    try { versions = await modVersionsOf(slug); } catch (_) { continue; }
+    let tried = 0;
+    for (const v of versions) {
+      if (tried++ >= 15) break;
+      try {
+        const cand = await fetchCandidate(v);
+        if (!cand || !cand.info.provides.includes(depId) || !fits(cand.info.version)) continue;
+        if (MODCOMPAT.findIncompatible([...(mods || []), { file: "cand", info: cand.info }], SERVER.mcVersion).some((x) => x.file === "cand" && !/^필요한 모드 '/.test(x.reason))) continue;
+        await fsp.copyFile(cand.path, path.join(DIRS.mod, cand.fileName));
+        setInstalledMeta(cand.fileName, { projectId: v.project_id, versionId: v.id, title: cand.info.name, kind: "mod" });
+        log(`[버전 맞추기] 없는 모드 설치: ${depId} → ${cand.fileName}`);
+        return `${cand.info.name} ${cand.info.version}`;
+      } catch (_) {}
+    }
   }
   return null;
 }
@@ -3638,7 +3669,7 @@ async function fixIncompatibleByVersion() {
       const dep = (b.reason.match(/필요한 모드 '([^']+)' 가 없음/) || [])[1];
       if (dep && !/^(minecraft|java|fabricloader)$/.test(dep)) {
         progress("fabric", 82, `필요한 모드 받는 중: ${dep}`);
-        const name = await installMissingDep(dep);
+        const name = await installMissingDep(dep, mods);
         if (name) { changed.push(`${name} 설치 (${b.name} 에 필요)`); progressed = true; break; }
       }
       // 같은 모드의 26.1.2 · 다른 모드와 맞는 버전으로 바꾸기
@@ -3684,8 +3715,22 @@ async function disableIncompatibleMods() {
     if (changed.length) send("toast", { msg: `모드 버전을 맞췄습니다: ${changed.slice(0, 3).join(", ")}${changed.length > 3 ? ` 외 ${changed.length - 3}개` : ""}`, kind: "ok" });
     // 그래도 남은 것만 끔 (안 끄면 게임이 켜지지 않음)
     const mods = await currentModSet();
+    // 다른 모드가 필요로 하는 모드(Sodium 같은 바탕 모드)는 끄지 않음 - 끄면 그걸 쓰는 모드가 전부 "빠져 있음"이 됨.
+    // 충돌(breaks)이면 바탕 모드 대신 상대 모드를 끔.
+    const neededBy = (file) => {
+      const m = mods.find((x) => x.file === file);
+      if (!m?.info) return 0;
+      const ids = new Set([...m.info.provides, ...(m.info.nested || []).flatMap((n) => n.provides)]);
+      return mods.filter((o) => o.file !== file && o.info && Object.keys(o.info.depends || {}).some((d) => ids.has(d))).length;
+    };
     const left = [
-      ...MODCOMPAT.findVersionProblems(mods).map((p) => ({ file: p.file, name: p.name, reason: `${p.otherName} ${p.otherVersion} 와 맞는 버전이 없음` })),
+      ...MODCOMPAT.findVersionProblems(mods).map((p) => {
+        // old: 요구하는 쪽(p.file)을 끔 / breaks: 바탕 모드가 아닌 쪽을 끔
+        let file = p.file, name = p.name, other = `${p.otherName} ${p.otherVersion}`;
+        if (p.kind === "breaks" && neededBy(p.file) > neededBy(p.otherFile)) { file = p.otherFile; name = p.otherName; other = p.name; }
+        else if (p.kind === "old" && neededBy(p.file) > 0 && neededBy(p.otherFile) === 0) { file = p.otherFile; name = p.otherName; other = p.name; }
+        return { file, name, reason: `${other} 와 맞는 버전이 없음` };
+      }),
       ...MODCOMPAT.findIncompatible(mods, SERVER.mcVersion).map((b) => ({ file: b.file, name: b.name, reason: b.reason })),
     ].filter((x, i, arr) => !x.file.startsWith(BUILTIN_PREFIX) && arr.findIndex((y) => y.file === x.file) === i);
     const prev = store.get("compatDisabledNames") || [];
