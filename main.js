@@ -1130,6 +1130,11 @@ ipcMain.handle("installed:toggle", async (_e, kind, fileName) => {
   const from = path.join(DIRS.mod, name);
   const to = name.endsWith(".disabled") ? from.replace(/\.disabled$/, "") : from + ".disabled";
   await fsp.rename(from, to);
+  // 사람이 끈 모드는 런처가 다시 켜지 않게 표시, 다시 켜면 표시 지움
+  const memo = store.get("compatDisabled") || {};
+  const base = plain(name);
+  if (name.endsWith(".disabled")) delete memo[base]; else memo[base] = { by: "user" };
+  store.set("compatDisabled", memo);
   return { ok: true };
 });
 
@@ -3466,10 +3471,11 @@ function candidateOk(mods, file, cand, watch) {
   const touched = new Set([...watch.map((w) => (w === file ? "cand:" + cand.fileName : w))]);
   touched.add("cand:" + cand.fileName);
   const vp = MODCOMPAT.findVersionProblems(next).filter((p) => touched.has(p.file) || touched.has(p.otherFile));
-  const inc = MODCOMPAT.findIncompatible(next, SERVER.mcVersion).filter((b) => b.file === "cand:" + cand.fileName);
+  // 필요한 모드가 없을 뿐이면 괜찮음 - 바꾼 다음에 그 모드를 받아 옴(fixIncompatibleByVersion)
+  const inc = MODCOMPAT.findIncompatible(next, SERVER.mcVersion).filter((b) => b.file === "cand:" + cand.fileName && !/^필요한 모드 '/.test(b.reason));
   return !vp.length && !inc.length;
 }
-// file 의 프로젝트에서, 바꿨을 때 문제가 풀리는 버전 찾기 (최신부터, 받는 건 최대 6개)
+// file 의 프로젝트에서, 바꿨을 때 문제가 풀리는 버전 찾기 (최신부터, 받는 건 최대 12개)
 async function findFixingVersion(mods, file, watch) {
   const pr = await projectOfFile(file);
   if (!pr) return null;
@@ -3477,7 +3483,7 @@ async function findFixingVersion(mods, file, watch) {
   const versions = (await modVersionsOf(pr.projectId)).filter((v) => v.id !== pr.versionId);
   let tried = 0;
   for (const v of versions) {
-    if (tried >= 6) break;
+    if (tried >= 12) break;
     tried++;
     try {
       const cand = await fetchCandidate(v);
@@ -3564,57 +3570,109 @@ ipcMain.handle("modver:unpin", async (_e, fileName) => {
 // 오류 해결: 버전 맞추기 + 켜질 수 없는 모드 끄기 (게임이 "호환되지 않는 모드"로 꺼졌을 때 알림 버튼)
 ipcMain.handle("compat:fix", async () => {
   if (gameProcess) return { ok: false, error: "게임을 끈 뒤에 해 주십시오." };
-  try {
-    const r = await resolveVersionProblems();
-    const off = [];
-    for (const p of r.unresolved) {
-      if (!fs.existsSync(path.join(DIRS.mod, p.file))) continue;
-      await fsp.rename(path.join(DIRS.mod, p.file), path.join(DIRS.mod, p.file + ".disabled")).catch(() => {});
-      off.push(p.name);
-    }
-    send("neogul:updated", {});
-    return { ok: true, changed: r.changed, disabled: off };
-  } catch (err) {
-    return { ok: false, error: String(err?.message || err) };
-  }
+  await disableIncompatibleMods(); // 버전 맞추기 · 없는 모드 설치 · 정말 맞는 게 없을 때만 끔 (결과는 알림으로)
+  return { ok: true, changed: [], disabled: [], done: true };
 });
 
 // PLAY 직전: 켜질 수 없는 모드(다른 마크 버전용 · 필요한 모드가 없는 것)를 꺼 둠(.disabled).
 // 그대로 두면 Fabric 이 "호환되지 않는 모드가 있습니다" 창만 띄우고 게임이 안 켜짐. 지우지는 않음.
 // 우리가 끈 걸 사람이 설치됨 탭에서 다시 켰으면 그 뜻을 따름(다시 끄지 않음).
+// 없는 의존 모드 id → Modrinth 에서 찾아 설치 (모드 id 와 Modrinth 주소가 다른 흔한 것들)
+const DEP_ID_TO_MODRINTH = {
+  "cloth-config2": "cloth-config", architectury: "architectury-api", owo: "owo-lib", yet_another_config_lib_v3: "yacl",
+  "yet-another-config-lib": "yacl", puzzleslib: "puzzles-lib", forgeconfigapiport: "forge-config-api-port", "balm-fabric": "balm",
+  "cardinal-components": "cardinal-components-api", resourcefullib: "resourceful-lib", resourcefulconfig: "resourceful-config",
+  bookshelf: "bookshelf-lib", fzzy_config: "fzzy-config", "player-animator": "playeranimator", fabric: "fabric-api", "fabric-api-base": "fabric-api",
+};
+async function installMissingDep(depId) {
+  const tries = [DEP_ID_TO_MODRINTH[depId], depId, depId.replace(/_/g, "-")].filter(Boolean);
+  if (/^fabric-/.test(depId)) tries.unshift("fabric-api"); // fabric-xxx 모듈은 Fabric API 안에 있음
+  for (const slug of [...new Set(tries)]) {
+    try {
+      const names = await installProject(slug, "mod");
+      log(`[버전 맞추기] 없는 모드 설치: ${depId} → ${names.join(", ")}`);
+      return names[0] || slug;
+    } catch (_) {}
+  }
+  return null;
+}
+// 켜질 수 없는 모드(다른 마크 버전용 · 필요한 모드 없음 · 안에 든 모드가 안 맞음)를 "버전을 맞춰서" 고침.
+// 끄는 건 26.1.2 에 맞는 파일이 정말 없을 때만.
+async function fixIncompatibleByVersion() {
+  const changed = [];
+  for (let round = 0; round < 4; round++) {
+    const mods = await currentModSet();
+    const bad = MODCOMPAT.findIncompatible(mods, SERVER.mcVersion).filter((b) => !b.file.startsWith(BUILTIN_PREFIX));
+    if (!bad.length) break;
+    let progressed = false;
+    for (const b of bad) {
+      const dep = (b.reason.match(/필요한 모드 '([^']+)' 가 없음/) || [])[1];
+      if (dep && !/^(minecraft|java|fabricloader)$/.test(dep)) {
+        progress("fabric", 82, `필요한 모드 받는 중: ${dep}`);
+        const name = await installMissingDep(dep);
+        if (name) { changed.push(`${name} 설치 (${b.name} 에 필요)`); progressed = true; break; }
+      }
+      // 같은 모드의 26.1.2 · 다른 모드와 맞는 버전으로 바꾸기
+      progress("fabric", 82, `모드 버전 맞추는 중: ${b.name}`);
+      const fix = await findFixingVersion(mods, b.file, [b.file]).catch(() => null);
+      if (fix) {
+        const before = mods.find((m) => m.file === b.file)?.info?.version || "";
+        await swapModFile(b.file, fix.cand, fix.projectId, b.reason);
+        changed.push(`${fix.cand.info.name} ${before} → ${fix.cand.info.version}`);
+        progressed = true;
+        break;
+      }
+    }
+    if (!progressed) break;
+  }
+  await fsp.rm(MOD_TMP, { recursive: true, force: true }).catch(() => {});
+  return changed;
+}
+
+// PLAY 직전: 버전을 맞춰서 고침(올리기 · 낮추기 · 없는 모드 설치). 26.1.2 에 맞는 파일이 정말 없을 때만 끔.
+// 예전에 런처가 꺼 둔 모드는 매번 다시 켜서 맞춰 봄(그새 맞는 버전이 나왔을 수 있음). 사람이 끈 모드는 건드리지 않음.
 async function disableIncompatibleMods() {
   try {
-    // 모드끼리 버전이 안 맞으면 먼저 맞는 버전으로 바꿔 봄(올리기 · 낮추기). 안 되면 아래에서 끔.
-    try {
-      const r = await resolveVersionProblems();
-      if (r.changed.length) send("toast", { msg: `모드 버전을 맞췄습니다: ${r.changed.slice(0, 3).join(", ")}${r.changed.length > 3 ? " 외" : ""}`, kind: "ok" });
-      const memo0 = store.get("compatDisabled") || {};
-      const off = [];
-      for (const p of r.unresolved) {
-        if (p.file.startsWith(BUILTIN_PREFIX) || memo0[p.file] || !fs.existsSync(path.join(DIRS.mod, p.file))) continue;
-        await fsp.rename(path.join(DIRS.mod, p.file), path.join(DIRS.mod, p.file + ".disabled")).catch(() => {});
-        memo0[p.file] = `${p.otherName} ${p.otherVersion} 와 버전이 맞지 않음`;
-        off.push(p.name);
-        log(`[호환 검사] 끔: ${p.file} - ${memo0[p.file]}`);
+    const memo = store.get("compatDisabled") || {};
+    for (const [file, why] of Object.entries(memo)) {
+      if (why && typeof why === "object" && why.by === "user") continue;
+      if (fs.existsSync(path.join(DIRS.mod, file + ".disabled")) && !fs.existsSync(path.join(DIRS.mod, file))) {
+        await fsp.rename(path.join(DIRS.mod, file + ".disabled"), path.join(DIRS.mod, file)).catch(() => {});
       }
-      if (off.length) { store.set("compatDisabled", memo0); send("toast", { msg: `버전이 맞는 파일이 없어 ${off.join(", ")} 를 꺼 두었습니다. 설치됨 탭에서 버전을 바꿀 수 있습니다.`, kind: "err" }); }
+      delete memo[file];
+    }
+    const changed = [];
+    try {
+      for (let i = 0; i < 3; i++) {
+        const r = await resolveVersionProblems();
+        const c2 = await fixIncompatibleByVersion();
+        changed.push(...r.changed, ...c2);
+        if (!r.changed.length && !c2.length) break;
+      }
     } catch (err) {
       log("[버전 맞추기] 실패(그대로 진행): " + (err?.message || err));
     }
-    const files = (await modFiles()).filter((f) => !/\.disabled$/i.test(f));
-    const mods = files.map((f) => ({ file: f, info: MODCOMPAT.readMod(path.join(DIRS.mod, f)) }));
-    const memo = store.get("compatDisabled") || {};
-    const bad = MODCOMPAT.findIncompatible(mods, SERVER.mcVersion).filter((b) => !b.file.startsWith(BUILTIN_PREFIX) && !memo[b.file]);
-    if (!bad.length) return;
-    for (const b of bad) {
-      await fsp.rename(path.join(DIRS.mod, b.file), path.join(DIRS.mod, b.file + ".disabled")).catch(() => {});
-      memo[b.file] = b.reason;
-      log(`[호환 검사] 끔: ${b.file} - ${b.reason}`);
+    if (changed.length) send("toast", { msg: `모드 버전을 맞췄습니다: ${changed.slice(0, 3).join(", ")}${changed.length > 3 ? ` 외 ${changed.length - 3}개` : ""}`, kind: "ok" });
+    // 그래도 남은 것만 끔 (안 끄면 게임이 켜지지 않음)
+    const mods = await currentModSet();
+    const left = [
+      ...MODCOMPAT.findVersionProblems(mods).map((p) => ({ file: p.file, name: p.name, reason: `${p.otherName} ${p.otherVersion} 와 맞는 버전이 없음` })),
+      ...MODCOMPAT.findIncompatible(mods, SERVER.mcVersion).map((b) => ({ file: b.file, name: b.name, reason: b.reason })),
+    ].filter((x, i, arr) => !x.file.startsWith(BUILTIN_PREFIX) && arr.findIndex((y) => y.file === x.file) === i);
+    const prev = store.get("compatDisabledNames") || [];
+    for (const x of left) {
+      await fsp.rename(path.join(DIRS.mod, x.file), path.join(DIRS.mod, x.file + ".disabled")).catch(() => {});
+      memo[x.file] = x.reason;
+      log(`[호환 검사] 맞는 버전이 없어 끔: ${x.file} - ${x.reason}`);
     }
     store.set("compatDisabled", memo);
-    const names = bad.slice(0, 3).map((b) => b.name).join(", ") + (bad.length > 3 ? ` 외 ${bad.length - 3}개` : "");
-    send("toast", { msg: `26.1.2 에서 켜질 수 없는 모드 ${bad.length}개를 꺼 두었습니다: ${names}`, kind: "err" });
-    send("neogul:updated", {});
+    const names = left.map((x) => x.name);
+    store.set("compatDisabledNames", names);
+    // 같은 걸 매번 알리지 않음 (새로 꺼진 게 있을 때만)
+    if (names.some((n) => !prev.includes(n))) {
+      send("toast", { msg: `26.1.2 에 맞는 버전이 아직 없어 잠시 꺼 둔 모드: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` 외 ${names.length - 3}개` : ""}. 맞는 버전이 나오면 PLAY 때 자동으로 다시 켭니다.`, kind: "err" });
+    }
+    if (changed.length || left.length) send("neogul:updated", {});
   } catch (err) {
     log("[호환 검사] 실패(그대로 진행): " + (err?.message || err));
   }

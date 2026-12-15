@@ -243,6 +243,7 @@ api.launch.onClosed(({ code, diag, early }) => {
         toast("모드 버전을 맞추는 중…");
         const f = await api.installed.fixCompat();
         if (!f.ok) return toast(f.error || "해결하지 못했습니다.", "err");
+        if (f.done) return toast("모드 버전을 맞췄습니다. 다시 PLAY 해 주십시오.", "ok");
         const parts = [f.changed.length ? `바꿈: ${f.changed.join(", ")}` : "", f.disabled.length ? `끔: ${f.disabled.join(", ")}` : ""].filter(Boolean);
         toast(parts.length ? `${parts.join(" / ")}. 다시 PLAY 해 주십시오.` : "바꿀 것을 찾지 못했습니다. '오류 내용 복사'로 보내 주십시오.", parts.length ? "ok" : "err");
       });
