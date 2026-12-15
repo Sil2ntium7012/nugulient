@@ -111,6 +111,7 @@ contextBridge.exposeInMainWorld("nugul", {
   },
   onNeogulUpdated: on("neogul:updated"),
   onToast: on("toast"),
+  record: { toggle: () => invoke("record:toggle"), state: () => invoke("record:state"), onState: on("record:state") },
   consent: { get: () => invoke("consent:get"), set: (agree) => invoke("consent:set", agree) },
   fontpack: { pick: () => invoke("fontpack:pick"), build: (o) => invoke("fontpack:build", o) },
   importer: {

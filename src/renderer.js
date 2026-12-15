@@ -1777,3 +1777,19 @@ $("#setConsent").addEventListener("click", async () => {
 });
 // 켤 때 아직 동의 안 했으면 바로 물어봄
 refreshConsentState().then((ok) => { if (!ok) setTimeout(() => askConsent(), 800); });
+
+// ─── 런처 녹화 단추 (게임이 켜져 있을 때만 보임, 단축키 Alt+F9) ─────────────────
+function showRecState(st) {
+  const b = $("#recBtn");
+  if (!b) return;
+  b.hidden = !st?.running;
+  b.classList.toggle("on", !!st?.recording);
+  $("#recLabel").textContent = st?.recording ? "녹화 중 · 멈춤" : "녹화";
+}
+api.record.onState(showRecState);
+api.record.state().then(showRecState).catch(() => {});
+$("#recBtn").addEventListener("click", async () => {
+  const r = await api.record.toggle();
+  if (!r.ok) return toast(r.error || "녹화하지 못했습니다.", "err");
+  toast(r.recording ? "녹화를 시작합니다. 녹화 프로그램을 처음 받는 중이면 잠시 걸립니다." : "녹화를 멈췄습니다. clips 폴더에 저장됩니다.", "ok");
+});

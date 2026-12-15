@@ -4,7 +4,7 @@
 // 너굴마을(mcng.kr, 26.1.2 Fabric) 하나만 쓰도록 줄인 버전.
 // 계정 서버 같은 건 없고, 모든 데이터는 이 PC 의 %APPDATA%\Nugulient 에만 저장됩니다.
 // ─────────────────────────────────────────────────────────────────────────────
-const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, powerMonitor, safeStorage, nativeImage } = require("electron");
+const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, powerMonitor, safeStorage, nativeImage, globalShortcut } = require("electron");
 const crypto = require("crypto");
 const os = require("os");
 const path = require("path");
@@ -3314,7 +3314,35 @@ function startRecordWatcher(runRoot, pid) {
   }, 500);
   // 미리 받아 둠 - 처음 누르는 순간 30MB를 기다리지 않게
   ensureFfmpeg().catch(() => {});
+  notifyRecord();
 }
+
+// 런처 쪽 녹화 단추 · 단축키(Alt+F9): 게임 안 [녹화]가 안 보이거나 안 눌려도 녹화할 수 있게.
+// 모드가 보내는 요청과 같은 길(recordStart / recordStop)을 씀 - 모드 HUD 의 빨간 점도 같이 뜸.
+function recordToggle() {
+  const w = recordWatch;
+  if (!w) return { ok: false, error: "게임이 켜져 있을 때만 녹화할 수 있습니다." };
+  if (w.proc) { recordStop(); return { ok: true, recording: false }; }
+  const q = store.get("recordQuality") || { height: 1080, fps: 60 };
+  recordStart({ action: "start", height: q.height, fps: q.fps }).catch(() => {});
+  return { ok: true, recording: true };
+}
+ipcMain.handle("record:toggle", () => recordToggle());
+ipcMain.handle("record:state", () => ({ running: !!recordWatch, recording: !!recordWatch?.proc, ready: !!ffmpegExePath() }));
+function notifyRecord() {
+  send("record:state", { running: !!recordWatch, recording: !!recordWatch?.proc });
+}
+setInterval(() => { if (recordWatch) notifyRecord(); }, 1000);
+app.whenReady().then(() => {
+  try {
+    globalShortcut.register("Alt+F9", () => {
+      const r = recordToggle();
+      if (!r.ok) return;
+      send("toast", { msg: r.recording ? "녹화를 시작합니다 (Alt+F9 로 멈춤)" : "녹화를 멈췄습니다. clips 폴더에 저장됩니다.", kind: "ok" });
+    });
+  } catch (_) {}
+});
+app.on("will-quit", () => { try { globalShortcut.unregisterAll(); } catch (_) {} });
 
 function stopRecordWatcher() {
   const w = recordWatch;
@@ -3324,6 +3352,7 @@ function stopRecordWatcher() {
   modIoUnlinkAll(w.runRoot, "record.json");
   modIoUnlinkAll(w.runRoot, "record-state.json");
   recordWatch = null;
+  notifyRecord();
 }
 
 // ─── 내 클라이언트 모드(Luna's Light) · Fabric API 자동 주입 ───────

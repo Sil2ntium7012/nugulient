@@ -725,3 +725,11 @@ img.ri-icon { object-fit: contain; background: var(--bg-3); }
 /* 정보 수집 동의 */
 .consent { width: 520px; }
 .consent-box { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: var(--r-md); background: var(--bg-2); border: 1px solid var(--border-soft); line-height: 1.6; font-size: 14px; }
+
+/* 런처 녹화 단추 */
+.rec-btn { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg-2); color: var(--text-0); font: inherit; font-weight: 700; cursor: pointer; }
+.rec-btn:hover { border-color: var(--text-2); }
+.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #d94b4b; opacity: .55; }
+.rec-btn.on { border-color: #d94b4b; }
+.rec-btn.on .rec-dot { opacity: 1; animation: recBlink 1s steps(2) infinite; }
+@keyframes recBlink { 50% { opacity: .2; } }
