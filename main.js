@@ -981,6 +981,7 @@ ipcMain.handle("launch:start", async () => {
     };
     await importOwnMinecraftOptions();
     await applyFirstRunOptions();
+    await applyModuleDefaults();
     await writeModLaunchFile(false);
 
     let lastPct = 0;
@@ -3689,6 +3690,117 @@ async function fixIncompatibleByVersion() {
   return changed;
 }
 
+// ─── 모든 모드를 최대한 살리는 버전 맞추기 ──────────────────────────────────────
+// 문제 수(모드끼리 버전 안 맞음 + 켜질 수 없음 + 없는 모드)를 점수로 두고, 문제에 걸린 모드들의 버전을 하나씩 바꿔 보며
+// 점수가 가장 많이 줄어드는 것부터 바꿈(올리기 · 낮추기 모두). 더 줄일 수 없을 때까지 반복.
+// 끄는 건 이걸로도 안 될 때, 가장 적게 끄는 조합으로만.
+function problemScore(mods, missingWeight = 0.5) {
+  const vp = MODCOMPAT.findVersionProblems(mods).length;
+  let inc = 0;
+  for (const b of MODCOMPAT.findIncompatible(mods, SERVER.mcVersion)) inc += /^필요한 모드 '/.test(b.reason) ? missingWeight : 1;
+  return vp + inc;
+}
+function problemFiles(mods) {
+  const set = new Set();
+  for (const p of MODCOMPAT.findVersionProblems(mods)) { set.add(p.file); set.add(p.otherFile); }
+  for (const b of MODCOMPAT.findIncompatible(mods, SERVER.mcVersion)) set.add(b.file);
+  return [...set].filter((f) => !f.startsWith(BUILTIN_PREFIX));
+}
+async function globalSolve() {
+  const changed = [];
+  const versionCache = new Map();
+  let downloads = 0;
+  const BUDGET = 60; // 한 번 PLAY 에 새로 받아 볼 후보 jar 수 한도
+  const pins = store.get("pinnedVersions") || {};
+  for (let iter = 0; iter < 8; iter++) {
+    const mods = await currentModSet();
+    const base = problemScore(mods);
+    if (base === 0) break;
+    let best = null;
+    for (const file of problemFiles(mods)) {
+      const pr = await projectOfFile(file).catch(() => null);
+      if (!pr || pins[pr.projectId]) continue;
+      if (!versionCache.has(pr.projectId)) versionCache.set(pr.projectId, await modVersionsOf(pr.projectId).catch(() => []));
+      for (const v of versionCache.get(pr.projectId).slice(0, 12)) {
+        if (v.id === pr.versionId) continue;
+        const file0 = v.files.find((f) => f.primary) || v.files[0];
+        const cached = file0 && fs.existsSync(path.join(MOD_TMP, v.id + "-" + safeName(file0.filename)));
+        if (!cached && downloads >= BUDGET) continue;
+        let cand;
+        try { cand = await fetchCandidate(v); } catch (_) { continue; }
+        if (!cached) downloads++;
+        if (!cand) continue;
+        progress("fabric", 83, `모드 버전 맞추는 중: ${cand.info.name} ${cand.info.version}`);
+        const next = mods.map((m) => (m.file === file ? { file: "cand:" + cand.fileName, info: cand.info } : m));
+        const sc = problemScore(next);
+        // 같은 점수면 정식판 · 최신을 고름 (목록이 최신 순이라 먼저 본 게 최신)
+        const rank = (x) => x.sc * 10 + (x.cand.version.version_type === "release" ? 0 : 1);
+        const cur = { file, cand, pr, sc };
+        if (sc < base && (!best || rank(cur) < rank(best))) best = cur;
+      }
+    }
+    if (!best) break;
+    const before = mods.find((m) => m.file === best.file)?.info?.version || "";
+    await swapModFile(best.file, best.cand, best.pr.projectId, `문제 ${base} → ${best.sc}`);
+    changed.push(`${best.cand.info.name} ${before} → ${best.cand.info.version}`);
+    // 새 버전이 필요로 하는 모드가 없으면 바로 받아 봄
+    const after = await currentModSet();
+    for (const b of MODCOMPAT.findIncompatible(after, SERVER.mcVersion)) {
+      const dep = (b.reason.match(/필요한 모드 '([^']+)' 가 없음/) || [])[1];
+      if (dep && !/^(minecraft|java|fabricloader)$/.test(dep)) {
+        const name = await installMissingDep(dep, after).catch(() => null);
+        if (name) changed.push(`${name} 설치`);
+      }
+    }
+  }
+  return changed;
+}
+// 그래도 남으면: 끌 모드를 가장 적게 고름 (바탕 모드를 끄면 그걸 쓰는 모드가 다 망가지므로 점수로 자연스럽게 피함)
+function chooseMinimalDisable(mods) {
+  const off = [];
+  let cur = mods;
+  for (let i = 0; i < 12; i++) {
+    const base = problemScore(cur, 1);
+    if (base === 0) break;
+    let best = null;
+    for (const f of problemFiles(cur)) {
+      const next = cur.filter((m) => m.file !== f);
+      const sc = problemScore(next, 1);
+      const m = cur.find((x) => x.file === f);
+      if (!best || sc < best.sc) best = { file: f, sc, name: m?.info?.name || f };
+    }
+    if (!best || best.sc >= base) break;
+    const why = [
+      ...MODCOMPAT.findVersionProblems(cur).filter((p) => p.file === best.file || p.otherFile === best.file).map((p) => (p.file === best.file ? `${p.otherName} ${p.otherVersion}` : p.name) + " 와 맞는 버전이 없음"),
+      ...MODCOMPAT.findIncompatible(cur, SERVER.mcVersion).filter((b) => b.file === best.file).map((b) => b.reason),
+    ][0] || "맞는 버전이 없음";
+    off.push({ file: best.file, name: best.name, reason: why });
+    cur = cur.filter((m) => m.file !== best.file);
+  }
+  return off;
+}
+
+// ─── 모드 기능 기본값: 설계도(blueprint)는 기본으로 꺼 둠 ─────────────────────
+// 한 번만 적용 - 사용자가 게임 안에서 다시 켜면 그 뒤로는 건드리지 않음. 게임이 꺼져 있을 때만 씀.
+async function applyModuleDefaults() {
+  if (store.get("moduleDefaultsV1")) return;
+  const file = path.join(GAME_DIR, "config", "lunaslight", "modules.json");
+  try {
+    let data = {};
+    if (fs.existsSync(file)) data = JSON.parse(await fsp.readFile(file, "utf-8"));
+    for (const id of ["blueprint", "blueprint_hud"]) {
+      const cur = data[id] && typeof data[id] === "object" ? data[id] : { settings: {} };
+      data[id] = { ...cur, enabled: false, settings: cur.settings || {} };
+    }
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await fsp.writeFile(file, JSON.stringify(data, null, 2), "utf-8");
+    store.set("moduleDefaultsV1", Date.now());
+    log("[모드 기본값] 설계도 기능을 꺼 둠 (게임 안 설정에서 켤 수 있음)");
+  } catch (err) {
+    log("[모드 기본값] 적용 실패: " + (err?.message || err));
+  }
+}
+
 // PLAY 직전: 버전을 맞춰서 고침(올리기 · 낮추기 · 없는 모드 설치). 26.1.2 에 맞는 파일이 정말 없을 때만 끔.
 // 예전에 런처가 꺼 둔 모드는 매번 다시 켜서 맞춰 봄(그새 맞는 버전이 나왔을 수 있음). 사람이 끈 모드는 건드리지 않음.
 async function disableIncompatibleMods() {
@@ -3712,27 +3824,17 @@ async function disableIncompatibleMods() {
     } catch (err) {
       log("[버전 맞추기] 실패(그대로 진행): " + (err?.message || err));
     }
+    try {
+      if (problemScore(await currentModSet()) > 0) changed.push(...(await globalSolve()));
+    } catch (err) {
+      log("[버전 맞추기] 전체 맞추기 실패(그대로 진행): " + (err?.message || err));
+    }
+    await fsp.rm(MOD_TMP, { recursive: true, force: true }).catch(() => {});
     if (changed.length) send("toast", { msg: `모드 버전을 맞췄습니다: ${changed.slice(0, 3).join(", ")}${changed.length > 3 ? ` 외 ${changed.length - 3}개` : ""}`, kind: "ok" });
     // 그래도 남은 것만 끔 (안 끄면 게임이 켜지지 않음)
     const mods = await currentModSet();
-    // 다른 모드가 필요로 하는 모드(Sodium 같은 바탕 모드)는 끄지 않음 - 끄면 그걸 쓰는 모드가 전부 "빠져 있음"이 됨.
-    // 충돌(breaks)이면 바탕 모드 대신 상대 모드를 끔.
-    const neededBy = (file) => {
-      const m = mods.find((x) => x.file === file);
-      if (!m?.info) return 0;
-      const ids = new Set([...m.info.provides, ...(m.info.nested || []).flatMap((n) => n.provides)]);
-      return mods.filter((o) => o.file !== file && o.info && Object.keys(o.info.depends || {}).some((d) => ids.has(d))).length;
-    };
-    const left = [
-      ...MODCOMPAT.findVersionProblems(mods).map((p) => {
-        // old: 요구하는 쪽(p.file)을 끔 / breaks: 바탕 모드가 아닌 쪽을 끔
-        let file = p.file, name = p.name, other = `${p.otherName} ${p.otherVersion}`;
-        if (p.kind === "breaks" && neededBy(p.file) > neededBy(p.otherFile)) { file = p.otherFile; name = p.otherName; other = p.name; }
-        else if (p.kind === "old" && neededBy(p.file) > 0 && neededBy(p.otherFile) === 0) { file = p.otherFile; name = p.otherName; other = p.name; }
-        return { file, name, reason: `${other} 와 맞는 버전이 없음` };
-      }),
-      ...MODCOMPAT.findIncompatible(mods, SERVER.mcVersion).map((b) => ({ file: b.file, name: b.name, reason: b.reason })),
-    ].filter((x, i, arr) => !x.file.startsWith(BUILTIN_PREFIX) && arr.findIndex((y) => y.file === x.file) === i);
+    // 끌 모드는 가장 적게 (바탕 모드를 끄면 그걸 쓰는 모드가 다 망가지므로 피함)
+    const left = chooseMinimalDisable(mods);
     const prev = store.get("compatDisabledNames") || [];
     for (const x of left) {
       await fsp.rename(path.join(DIRS.mod, x.file), path.join(DIRS.mod, x.file + ".disabled")).catch(() => {});
