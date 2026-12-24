@@ -670,6 +670,54 @@ function javaWorks(bin) {
     }
   });
 }
+// 자바 주 버전 (java -version 의 "25.0.1" → 25)
+function javaMajor(bin) {
+  return new Promise((resolve) => {
+    try {
+      const exe = process.platform === "win32" ? path.join(path.dirname(bin), "java.exe") : bin;
+      const p = require("child_process").spawn(fs.existsSync(exe) ? exe : bin, ["-version"], { windowsHide: true });
+      let out = "";
+      p.stderr.on("data", (d) => (out += d));
+      p.stdout.on("data", (d) => (out += d));
+      const t = setTimeout(() => { try { p.kill(); } catch (_) {} resolve(0); }, 15000);
+      p.on("error", () => { clearTimeout(t); resolve(0); });
+      p.on("close", (code) => { clearTimeout(t); const m = out.match(/version "(\d+)/); resolve(code === 0 && m ? Number(m[1]) : 0); });
+    } catch (_) { resolve(0); }
+  });
+}
+// 공식 런처 · 다른 런처 · 직접 설치한 자바 중 25 버전 찾기
+async function findInstalledJava() {
+  const env = process.env;
+  const roots = [
+    path.join(app.getPath("appData"), ".minecraft", "runtime"),
+    env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "Packages", "Microsoft.4297127D64EC6_8wekyb3d8bbwe", "LocalCache", "Local", "runtime"),
+    path.join(app.getPath("appData"), "PrismLauncher", "java"),
+    path.join(app.getPath("appData"), "ModrinthApp", "meta", "java_versions"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Eclipse Adoptium"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Java"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Microsoft"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Zulu"),
+  ].filter((d) => d && fs.existsSync(d));
+  const exe = process.platform === "win32" ? "javaw.exe" : "java";
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > 5 || found.length > 30) return;
+    let ents = [];
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === "bin" && fs.existsSync(path.join(p, exe))) found.push(path.join(p, exe));
+        else if (!/^(lib|legal|include|jmods|conf|man)$/i.test(e.name)) walk(p, depth + 1);
+      }
+    }
+  };
+  for (const r of roots) walk(r, 0);
+  for (const bin of found) {
+    if ((await javaMajor(bin)) === JAVA_VERSION && (await javaWorks(bin))) return bin;
+  }
+  return null;
+}
 async function ensureJava() {
   const own = path.join(ROOT, "runtime", `jre-${JAVA_VERSION}`);
   const existing = javaIn(own);
@@ -682,13 +730,49 @@ async function ensureJava() {
   const novaJava = javaIn(path.join(app.getPath("appData"), "NovaClient", "runtime", `jre-${JAVA_VERSION}`));
   if (novaJava && (await javaWorks(novaJava))) return novaJava;
 
+  // PC 에 이미 깔린 자바 25 (공식 런처 · 다른 런처 · 직접 설치) - 받을 필요 없음
+  const local = await findInstalledJava();
+  if (local) { log("[자바] 이미 깔린 자바 사용: " + local); return local; }
+
   const osKey = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "mac" : "linux";
   const arch = process.arch === "arm64" ? "aarch64" : "x64";
   const ext = osKey === "windows" ? "zip" : "tar.gz";
-  const url = `https://api.adoptium.net/v3/binary/latest/${JAVA_VERSION}/ga/${osKey}/${arch}/jre/hotspot/normal/eclipse`;
   await fsp.mkdir(own, { recursive: true });
   const archive = path.join(own, `jre.${ext}`);
-  await download(url, archive, (p) => progress("java", p, `자바 ${JAVA_VERSION} 받는 중`));
+  // 받는 곳 여러 개: 한 곳이 막혀도(403 등) 다음 곳에서 받음
+  const sources = [
+    { name: "Adoptium", url: async () => `https://api.adoptium.net/v3/binary/latest/${JAVA_VERSION}/ga/${osKey}/${arch}/jre/hotspot/normal/eclipse` },
+    { name: "Adoptium(GitHub)", url: async () => {
+      const r = await fetch(`https://api.adoptium.net/v3/assets/latest/${JAVA_VERSION}/hotspot?os=${osKey}&architecture=${arch}&image_type=jre`, { headers: { "User-Agent": USER_AGENT }, timeout: 15000 });
+      if (!r.ok) throw new Error(`목록 ${r.status}`);
+      const j = await r.json();
+      return j?.[0]?.binary?.package?.link;
+    } },
+    { name: "Azul Zulu", url: async () => {
+      const q = new URLSearchParams({ java_version: String(JAVA_VERSION), os: osKey === "mac" ? "macos" : osKey, arch: arch === "aarch64" ? "aarch64" : "x64", archive_type: ext, java_package_type: "jre", javafx_bundled: "false", latest: "true", release_status: "ga" });
+      const r = await fetch(`https://api.azul.com/metadata/v1/zulu/packages/?${q}`, { headers: { "User-Agent": USER_AGENT }, timeout: 15000 });
+      if (!r.ok) throw new Error(`목록 ${r.status}`);
+      const j = await r.json();
+      return Array.isArray(j) ? j[0]?.download_url : null;
+    } },
+    { name: "Microsoft", url: async () => `https://aka.ms/download-jdk/microsoft-jdk-${JAVA_VERSION}-${osKey === "mac" ? "macos" : osKey}-${arch}.${ext}` },
+  ];
+  const errors = [];
+  let ok = false;
+  for (const src of sources) {
+    try {
+      const url = await src.url();
+      if (!url) throw new Error("주소 없음");
+      await download(url, archive, (p) => progress("java", p, `자바 ${JAVA_VERSION} 받는 중 (${src.name})`));
+      ok = true;
+      log(`[자바] ${src.name} 에서 받음`);
+      break;
+    } catch (err) {
+      errors.push(`${src.name}: ${err?.message || err}`);
+      log(`[자바] ${src.name} 에서 받지 못함: ${err?.message || err}`);
+    }
+  }
+  if (!ok) throw new Error(`자바를 받지 못했습니다. 받는 곳이 모두 막혀 있습니다 (${errors.join(" / ")})`);
   progress("java", 100, "자바 압축 푸는 중");
   if (ext === "zip") await extractZip(archive, { dir: own });
   else await tar.x({ file: archive, cwd: own });
@@ -895,6 +979,10 @@ function diagnoseCrash(code) {
 // 게임을 켜기 전 실패 이유 → 사람 말
 function launchFailText(raw, fallback) {
   const t = String(raw || "");
+  if (/자바를 받지 못했습니다/.test(t))
+    return "자바를 받지 못했습니다. 받는 곳이 모두 막혀 있습니다(403). 학교 · 회사 · 공용 와이파이나 VPN 이면 다른 인터넷(휴대폰 핫스팟 등)으로 한 번만 PLAY 해 주십시오. 한 번 받으면 그 뒤로는 다시 받지 않습니다.";
+  if (/다운로드 실패 \(403\)/.test(t))
+    return "파일 받는 곳이 접속을 막았습니다(403). 학교 · 회사 · 공용 와이파이나 VPN 이면 다른 인터넷으로 다시 해 주십시오.";
   if (/ENOTFOUND|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|getaddrinfo|socket hang up|network|fetch failed|timeout/i.test(t))
     return "게임 파일을 받지 못했습니다. 인터넷 연결을 확인해 주십시오. (마인크래프트 서버에 닿지 않음)";
   if (/EPERM|EACCES|EBUSY|operation not permitted|access is denied|액세스가 거부/i.test(t))
